@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import type {
   ExtensionAPI,
   ExtensionToolContext,
@@ -23,6 +23,9 @@ const parent = {
 const sibling = { ...self, address: 't3', agent: 'pi', status: 'done' };
 const unrelated = { ...sibling, address: 't4', parent: 't8' };
 const child = { ...self, address: 't5', parent: self.address };
+const idleWait = { ended: true, reason: 'status', status: 'idle' };
+const messageWait = { ended: false, reason: 'message', status: null, from: 't1' };
+const childCwd = resolve('child workspace');
 const delegationTools = 'hc_subagent,hc_renew,hc_read,hc_stop,hc_rm';
 const childSessionSlug = (cwd: string) =>
   `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
@@ -46,8 +49,8 @@ function register(
     undefined,
     inboxRoot,
   );
-  return (name: string, params: Record<string, unknown>) =>
-    tools.get(name)!.execute('test', params, undefined, undefined, {
+  return (name: string, params: Record<string, unknown>, signal?: AbortSignal) =>
+    tools.get(name)!.execute('test', params, signal, undefined, {
       cwd,
       sessionManager: { getSessionDir: () => sessionDir },
     } as unknown as ExtensionToolContext);
@@ -83,8 +86,9 @@ test('hc_ls returns the CLI listing and includes finished terminals on request',
   ]);
 });
 
-test('hc_subagent launches an interactive child and waits for idle before sending its task', async () => {
+test('hc_subagent launches once and waits through four message wakes before sending', async () => {
   const calls: string[][] = [];
+  let waits = 0;
   const invoke = register(async (command, args) => {
     if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
     calls.push(args);
@@ -92,9 +96,9 @@ test('hc_subagent launches an interactive child and waits for idle before sendin
       case 'run':
         return stdout(child);
       case 'wait':
-        return stdout({ reason: 'status', status: 'idle' });
+        return stdout(++waits <= 4 ? messageWait : idleWait);
       case 'get':
-        return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
+        return stdout({ ...child, status: { app: 'pi', state: waits > 4 ? 'idle' : 'working' } });
       case 'send':
         return stdout({ started: true, turn: 0 });
       default:
@@ -104,6 +108,7 @@ test('hc_subagent launches an interactive child and waits for idle before sendin
   const output = await invoke('hc_subagent', {
     name: 'review',
     task: '-p @notes\nReview this',
+    cwd: 'child workspace',
     labels: { role: 'reviewer', scope: 'file=a b.ts' },
   });
   expect(calls).toEqual([
@@ -115,7 +120,7 @@ test('hc_subagent launches an interactive child and waits for idle before sendin
       '--name',
       'review',
       '--cwd',
-      workspace,
+      childCwd,
       '--label',
       'pi-herdr-agents=agent',
       '--label',
@@ -134,7 +139,7 @@ test('hc_subagent launches an interactive child and waits for idle before sendin
       '--exclude-tools',
       delegationTools,
     ],
-    ['wait', '--json', '--timeout', '30', '--', 't5'],
+    ...Array.from({ length: 5 }, () => ['wait', '--json', '--timeout', '30', '--', 't5']),
     ['get', '--json', '--', 't5'],
     [
       'send',
@@ -147,8 +152,8 @@ test('hc_subagent launches an interactive child and waits for idle before sendin
     ],
   ]);
   expect(output.details).toMatchObject({
-    terminal: { address: 't5' },
-    first_message: { sent: true, started: true },
+    terminal: { address: 't5', cwd: childCwd },
+    first_message: { sent: true, started: true, turn: 0, attempts: 1 },
   });
 });
 
@@ -180,7 +185,7 @@ test('hc_subagent passes the child session directory to the child', async () => 
         runs.push(args);
         return stdout(child);
       }
-      if (args[0] === 'wait') return stdout({});
+      if (args[0] === 'wait') return stdout(idleWait);
       if (args[0] === 'get') return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
       if (args[0] === 'send') return stdout({ started: true });
       throw new Error(`Unexpected ${args[0]}`);
@@ -248,7 +253,7 @@ test('hc_subagent resolves an agent in the parent workspace and enables the HC r
         expect(args[args.indexOf('--cwd') + 1]).toBe(join(cwd, 'child'));
         return stdout(child);
       }
-      if (args[0] === 'wait') return stdout({});
+      if (args[0] === 'wait') return stdout(idleWait);
       if (args[0] === 'get') return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
       if (args[0] === 'send') return stdout({ started: true, turn: 1 });
       throw new Error(`Unexpected ${args[0]}`);
@@ -397,7 +402,7 @@ test('hc_subagent preserves the child address when startup is blocked', async ()
       case 'run':
         return stdout(child);
       case 'wait':
-        return stdout({ reason: 'status', status: 'blocked' });
+        return stdout({ ended: true, reason: 'status', status: 'blocked' });
       case 'get':
         return stdout({ ...child, status: { app: 'pi', state: 'blocked' } });
       default:
@@ -410,6 +415,145 @@ test('hc_subagent preserves the child address when startup is blocked', async ()
     terminal: { address: 't5', status: 'blocked' },
     first_message: { sent: false, reason: expect.stringContaining('hc_read') },
   });
+});
+
+test('hc_subagent expires its readiness budget across message and timeout wakes', async () => {
+  let elapsed = 0;
+  const clock = spyOn(performance, 'now').mockImplementation(() => elapsed);
+  const calls: string[] = [];
+  const waits: Array<{ seconds: number; timeout: number | undefined }> = [];
+  const invoke = register(async (command, args, options) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    calls.push(args[0]!);
+    switch (args[0]) {
+      case 'run':
+        return stdout(child);
+      case 'wait':
+        waits.push({ seconds: Number(args[3]), timeout: options?.timeout });
+        elapsed += [20_000, 20_000, 20_000, 24_500, 6_000][waits.length - 1]!;
+        return stdout(
+          waits.length === 3 || waits.length === 5
+            ? { ended: false, reason: 'timeout', status: 'working' }
+            : messageWait,
+        );
+      case 'get':
+        return stdout({ ...child, status: { app: 'pi', state: 'blocked' } });
+      default:
+        throw new Error(`Unexpected ${args[0]}`);
+    }
+  });
+  try {
+    const output = await invoke('hc_subagent', { name: 'review', task: 'Review the change' });
+    expect(output.details).toMatchObject({
+      terminal: { address: 't5', status: 'blocked' },
+      first_message: { sent: false, reason: expect.stringMatching(/90\.5 seconds.*blocked/) },
+    });
+    expect(calls).toEqual(['run', 'wait', 'wait', 'wait', 'wait', 'wait', 'get']);
+    expect(waits.map(({ seconds }) => seconds)).toEqual([30, 30, 30, 30, 5.5]);
+    for (const { seconds, timeout } of waits) {
+      expect(timeout).toBeGreaterThan(seconds * 1_000);
+      expect(timeout).toBeLessThanOrEqual(seconds * 1_000 + 10_000);
+    }
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test.each([
+  { exit_code: 7, signal: null, detail: 'exit code 7' },
+  { exit_code: null, signal: 15, detail: 'signal 15' },
+])(
+  'hc_subagent reports a terminal exit with $detail without looking it up again',
+  async ({ exit_code, signal, detail }) => {
+    const calls: string[] = [];
+    const invoke = register(async (command, args) => {
+      if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+      calls.push(args[0]!);
+      switch (args[0]) {
+        case 'run':
+          return stdout({ ...child, cwd: childCwd });
+        case 'wait':
+          return stdout({ ended: true, reason: 'exit', status: null, exit_code, signal });
+        case 'get':
+          return { ...stdout(null), code: 3, stderr: '{"error":{"kind":"not_found"}}' };
+        default:
+          throw new Error(`Unexpected ${args[0]}`);
+      }
+    });
+    const output = await invoke('hc_subagent', { name: 'review', task: 'Review the change' });
+    expect(output.details).toMatchObject({
+      terminal: { address: 't5', cwd: childCwd },
+      first_message: { sent: false, reason: expect.stringContaining(detail) },
+    });
+    expect(calls).toEqual(['run', 'wait']);
+  },
+);
+
+test('hc_subagent rejects an unknown wait reason without delivering the task', async () => {
+  const calls: string[] = [];
+  const invoke = register(async (command, args) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    calls.push(args[0]!);
+    if (args[0] === 'run') return stdout(child);
+    if (args[0] === 'wait') return stdout({ ...idleWait, reason: 'output' });
+    if (args[0] === 'get') return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
+    return stdout({ started: true, turn: 0 });
+  });
+  const output = await invoke('hc_subagent', { name: 'review', task: 'Review the change' });
+  expect(output.details).toMatchObject({
+    first_message: { sent: false, reason: expect.stringContaining('output') },
+  });
+  expect(calls).toEqual(['run', 'wait']);
+});
+
+test.each([
+  ['delivery is ambiguous', { ...stdout(null), killed: true }, { sent: null }],
+  [
+    'the task did not start',
+    stdout({ started: false, turn: 2 }),
+    { sent: true, started: false, turn: 2 },
+  ],
+])('hc_subagent does not retry when %s', async (_case, delivery, first_message) => {
+  const calls: string[] = [];
+  const invoke = register(async (command, args) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    calls.push(args[0]!);
+    switch (args[0]) {
+      case 'run':
+        return stdout(child);
+      case 'wait':
+        return stdout(idleWait);
+      case 'get':
+        return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
+      case 'send':
+        return delivery;
+      default:
+        throw new Error(`Unexpected ${args[0]}`);
+    }
+  });
+  const output = await invoke('hc_subagent', { name: 'review', task: 'Review the change' });
+  expect(output.details).toMatchObject({ first_message });
+  expect(calls).toEqual(['run', 'wait', 'get', 'send']);
+});
+
+test('hc_subagent stops after an abort during wait', async () => {
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const invoke = register(async (command, args, options) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    calls.push(args[0]!);
+    expect(options?.signal).toBe(controller.signal);
+    if (args[0] === 'run') return stdout(child);
+    if (args[0] === 'wait') {
+      controller.abort(new Error('Startup cancelled'));
+      return stdout(messageWait);
+    }
+    throw new Error(`Unexpected ${args[0]}`);
+  });
+  await expect(
+    invoke('hc_subagent', { name: 'review', task: 'Review the change' }, controller.signal),
+  ).rejects.toThrow('Startup cancelled');
+  expect(calls).toEqual(['run', 'wait']);
 });
 
 test('hc_subagent rejects the reserved agent label before invoking a CLI', async () => {
@@ -551,7 +695,7 @@ test('hc_subagent places the child in a new, shared, or own tab', async () => {
         runs.push(args.filter((arg) => arg.startsWith('herdr.')));
         return stdout(child);
       case 'wait':
-        return stdout({});
+        return stdout(idleWait);
       case 'send':
         return stdout({ started: true, turn: 1 });
       default:
@@ -610,7 +754,7 @@ test.each(['sequential', 'concurrent'])(
           return stdout(terminal);
         }
         case 'wait':
-          return stdout({});
+          return stdout(idleWait);
         case 'send':
           return stdout({ started: true });
         default:
@@ -642,16 +786,20 @@ test.each(['sequential', 'concurrent'])(
   },
 );
 
-test('hc_renew types /new, waits for a new session, and sends the new task', async () => {
+test('hc_renew verifies the new session and waits through four message wakes before sending', async () => {
   let status = 'done';
   let session: string | undefined = 's1';
+  let verified = false;
+  let waits = 0;
   const calls: string[][] = [];
   const invoke = register(async (_command, args) => {
     switch (args[0]) {
       case 'get':
         if (args.at(-1) === self.address) return stdout(self);
+        if (session === 's2') verified = true;
         return stdout({
           ...child,
+          cwd: session === 's2' ? undefined : childCwd,
           labels: session ? { 'pi-herdr-agents.session': session } : {},
           status: { app: 'pi', state: status },
         });
@@ -662,7 +810,14 @@ test('hc_renew types /new, waits for a new session, and sends the new task', asy
         session = 's2';
         return stdout({});
       case 'wait':
-        return stdout({});
+        expect(verified).toBe(true);
+        calls.push(args);
+        if (++waits <= 4) {
+          status = 'working';
+          return stdout(messageWait);
+        }
+        status = 'idle';
+        return stdout(idleWait);
       case 'send':
         calls.push(args);
         status = 'working';
@@ -684,9 +839,13 @@ test('hc_renew types /new, waits for a new session, and sends the new task', asy
   session = 's1';
   status = 'idle';
   const output = await invoke('hc_renew', { target: child.address, task: 'Next unit' });
-  expect(output.details).toMatchObject({ first_message: { sent: true } });
+  expect(output.details).toMatchObject({
+    terminal: { address: 't5', cwd: childCwd },
+    first_message: { sent: true, started: true, turn: 1, attempts: 1 },
+  });
   expect(calls).toEqual([
     ['keys', '--json', '--', 't5', '/', 'n', 'e', 'w', 'enter'],
+    ...Array.from({ length: 5 }, () => ['wait', '--json', '--timeout', '30', '--', 't5']),
     ['send', '--json', '--if', 'idle', '--', 't5', expect.stringContaining('Next unit')],
   ]);
 });
@@ -946,7 +1105,7 @@ test('hc_subagent keeps waiting for a slow Pi and retries after a status change'
       case 'run':
         return stdout(child);
       case 'wait':
-        return stdout({ reason: 'status' });
+        return stdout(idleWait);
       case 'get':
         return stdout({ ...child, status: { app: 'pi', state: states.shift() ?? 'idle' } });
       case 'send':
@@ -963,7 +1122,10 @@ test('hc_subagent keeps waiting for a slow Pi and retries after a status change'
   expect(
     (await invoke('hc_subagent', { name: 'review', task: 'Review the change' })).details,
   ).toMatchObject({ first_message: { sent: true, started: true, attempts: 3 } });
-  expect(sends).toHaveLength(2);
+  expect(sends.map((args) => args.slice(0, 6))).toEqual([
+    ['send', '--json', '--if', 'idle', '--', child.address],
+    ['send', '--json', '--if', 'idle', '--', child.address],
+  ]);
 });
 
 test('hc_subagent stops waiting when the child reports an error', async () => {
@@ -974,7 +1136,7 @@ test('hc_subagent stops waiting when the child reports an error', async () => {
       case 'run':
         return stdout(child);
       case 'wait':
-        return stdout({ reason: 'status', status: 'error' });
+        return stdout({ ended: true, reason: 'status', status: 'error' });
       case 'get':
         gets++;
         return stdout({ ...child, status: { app: 'pi', state: 'error' } });
