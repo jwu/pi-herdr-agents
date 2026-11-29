@@ -437,6 +437,8 @@ test('hc_subagent expires its readiness budget across message and timeout wakes'
             : messageWait,
         );
       case 'get':
+        expect(options?.timeout).toBeGreaterThan(0);
+        expect(options?.timeout).toBeLessThanOrEqual(2_000);
         return stdout({ ...child, status: { app: 'pi', state: 'blocked' } });
       default:
         throw new Error(`Unexpected ${args[0]}`);
@@ -789,25 +791,30 @@ test.each(['sequential', 'concurrent'])(
 test('hc_renew verifies the new session and waits through four message wakes before sending', async () => {
   let status = 'done';
   let session: string | undefined = 's1';
+  let renewalStarted = false;
   let verified = false;
   let waits = 0;
   const calls: string[][] = [];
   const invoke = register(async (_command, args) => {
     switch (args[0]) {
-      case 'get':
+      case 'get': {
         if (args.at(-1) === self.address) return stdout(self);
         if (session === 's2') verified = true;
-        return stdout({
+        const current = {
           ...child,
-          cwd: session === 's2' ? undefined : childCwd,
+          cwd: renewalStarted ? undefined : childCwd,
           labels: session ? { 'pi-herdr-agents.session': session } : {},
           status: { app: 'pi', state: status },
-        });
+        };
+        if (renewalStarted) session = 's2';
+        return stdout(current);
+      }
       case 'ls':
         return stdout({ terminals: [child] });
       case 'keys':
         calls.push(args);
-        session = 's2';
+        renewalStarted = true;
+        session = undefined;
         return stdout({});
       case 'wait':
         expect(verified).toBe(true);

@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Type } from 'typebox';
 import {
   loadAgentDefinitions,
@@ -40,9 +41,20 @@ const includeFinishedParam = Type.Optional(
 const childSessionsDir = 'hc-children';
 const reservedLabel = agentLabel.split('=')[0];
 const placementLabels = ['herdr.space', 'herdr.tab'];
-const startAttempts = 3;
-const startWaitSeconds = 30;
+const startBudgetMs = 90_000;
+const startMaxWaitMs = 30_000;
+const startWaitGraceMs = 10_000;
+const startStatusIntervalMs = 1_000;
 type Tab = 'hidden' | 'new' | 'shared' | 'self';
+
+interface WaitResult {
+  ended: boolean;
+  reason: string;
+  status: string | null;
+  exit_code?: number | null;
+  signal?: number | null;
+  from?: string | null;
+}
 
 function result<T>(data: T) {
   return {
@@ -228,7 +240,15 @@ export function registerHcTools(
     return ['--label', `herdr.space=${space}`, '--label', `herdr.tab=${tabId}`];
   }
 
-  async function startTask(hc: HcClient, child: string, message: string, signal?: AbortSignal) {
+  async function startTask(
+    hc: HcClient,
+    initial: ReturnType<typeof summarizeTerminal>,
+    message: string,
+    signal?: AbortSignal,
+  ) {
+    const startedAt = performance.now();
+    const deadline = startedAt + startBudgetMs;
+    const child = initial.address;
     const task = [
       `Task from your HC parent ${address}:`,
       message,
@@ -236,38 +256,83 @@ export function registerHcTools(
       'When you finish or get blocked, report to your parent with hc_send: the outcome, what changed, and how you verified it. Use hc_agents to find siblings if you need to coordinate.',
     ].join('\n\n');
 
-    // Pi can take longer than one wait to start. Until hc types the task, nothing has reached the
-    // child, so waiting again cannot deliver it twice.
-    let terminal: ReturnType<typeof summarizeTerminal> | undefined;
-    for (let attempt = 1; attempt <= startAttempts; attempt++) {
-      let current: Terminal;
+    let terminal = initial;
+    let lastStatus = terminal.status;
+    // An attempt is a status wake followed by a readiness check. Message and timeout wakes do not count.
+    let attempts = 0;
+    const failure = (reason: string) => ({ terminal, first_message: { sent: false, reason } });
+    const refresh = async (timeout: number) => {
+      const current = await hc.command<Terminal>('get', ['--', child], timeout);
+      terminal = {
+        ...summarizeTerminal(current),
+        address: child,
+        cwd: current.cwd ?? terminal.cwd,
+      };
+      lastStatus =
+        current.state === 'live' ? (current.status?.state ?? current.state) : current.state;
+      return current;
+    };
+
+    for (let now = performance.now(); now < deadline; now = performance.now()) {
+      const waitMs = Math.min(startMaxWaitMs, deadline - now);
+      let wake: WaitResult;
       try {
-        await hc.command('wait', ['--timeout', String(startWaitSeconds), '--', child], 40_000);
-        current = await hc.get(child);
+        wake = await hc.command<WaitResult>(
+          'wait',
+          ['--timeout', String(waitMs / 1_000), '--', child],
+          Math.ceil(waitMs) + startWaitGraceMs,
+        );
       } catch (error) {
         if (signal?.aborted) throw error;
-        return { terminal, first_message: { sent: false, reason: String(error) } };
+        if (performance.now() >= deadline) break;
+        return failure(String(error));
       }
 
-      terminal = summarizeTerminal(current);
+      if (wake?.reason === 'exit') {
+        const detail = [
+          wake.exit_code != null ? `exit code ${wake.exit_code}` : undefined,
+          wake.signal != null ? `signal ${wake.signal}` : undefined,
+        ].filter(Boolean);
+        return failure(
+          `The child terminal exited${detail.length ? ` (${detail.join(', ')})` : ''}.`,
+        );
+      }
+      if (wake?.reason === 'message' && wake.ended === false) continue;
+      lastStatus = wake?.status ?? lastStatus;
+      if (wake?.reason === 'timeout' && wake.ended === false) continue;
+      if (wake?.reason !== 'status' || wake.ended !== true) {
+        return failure(
+          `hc wait returned an unexpected result with reason ${String(wake?.reason)}.`,
+        );
+      }
+
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      attempts++;
+      let current: Terminal;
+      try {
+        current = await refresh(Math.min(15_000, Math.ceil(remaining)));
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (performance.now() >= deadline) break;
+        return failure(String(error));
+      }
       const state = current.status?.state;
       if (current.state !== 'live' || ['blocked', 'error', 'done'].includes(state ?? '')) {
-        return {
-          terminal,
-          first_message: {
-            sent: false,
-            reason: `Pi is ${state ?? current.state} instead of idle. Inspect the terminal with hc_read before sending the task.`,
-          },
-        };
+        return failure(
+          `Pi is ${lastStatus} instead of idle. Inspect the terminal with hc_read before sending the task.`,
+        );
       }
+      if (performance.now() >= deadline) break;
       if (state !== 'idle' || current.status?.app !== 'pi') {
-        // hc wait may return at once while Pi has not reported a status yet.
-        await new Promise((done) => setTimeout(done, 1_000));
+        // A live terminal can return a non-actionable status immediately on every wait.
+        const pause = Math.min(now + startStatusIntervalMs, deadline) - performance.now();
+        if (pause > 0) await delay(pause, undefined, { signal });
         continue;
       }
       try {
         const delivery = await hc.send(current, task, { strictStatus: true });
-        return { terminal, first_message: { sent: true, attempts: attempt, ...delivery } };
+        return { terminal, first_message: { sent: true, attempts, ...delivery } };
       } catch (error) {
         if (signal?.aborted) throw error;
         // The status changed before hc typed anything, so the task can wait for the next idle.
@@ -275,13 +340,18 @@ export function registerHcTools(
         return { terminal, first_message: { sent: null, reason: String(error) } };
       }
     }
-    return {
-      terminal,
-      first_message: {
-        sent: false,
-        reason: `Pi did not reach idle in ${startAttempts * startWaitSeconds} seconds. Inspect the terminal with hc_read before sending the task.`,
-      },
-    };
+
+    signal?.throwIfAborted();
+    try {
+      await refresh(1_000);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // A terminal may have disappeared. Keep the last status observed before the lookup.
+    }
+    const elapsed = ((performance.now() - startedAt) / 1_000).toFixed(1);
+    return failure(
+      `Pi's readiness budget expired after ${elapsed} seconds. Its last observed status was ${lastStatus ?? 'unknown'}. Inspect the terminal with hc_read before sending the task.`,
+    );
   }
 
   async function directChild(hc: HcClient, target: string) {
@@ -441,8 +511,9 @@ export function registerHcTools(
         );
       }
       const terminal = await pending;
-      const started = await startTask(hc, terminal.address, message, signal);
-      return result({ ...started, terminal: started.terminal ?? terminal });
+      return result(
+        await startTask(hc, { ...terminal, cwd: terminal.cwd ?? childCwd }, message, signal),
+      );
     },
   });
 
@@ -478,8 +549,9 @@ export function registerHcTools(
       await hc.command('keys', ['--', child.address, '/', 'n', 'e', 'w', 'enter']);
       let renewed = false;
       for (let attempt = 0; !renewed && attempt < 100; attempt++) {
-        await new Promise((done) => setTimeout(done, 100));
-        renewed = (await hc.get(child.address)).labels?.[sessionLabelKey] !== session;
+        await delay(100, undefined, { signal });
+        const nextSession = (await hc.get(child.address)).labels?.[sessionLabelKey];
+        renewed = !!nextSession && nextSession !== session;
       }
       if (!renewed) {
         return result({
@@ -491,8 +563,14 @@ export function registerHcTools(
           },
         });
       }
-      const started = await startTask(hc, child.address, message, signal);
-      return result({ ...started, terminal: started.terminal ?? summarizeTerminal(current) });
+      return result(
+        await startTask(
+          hc,
+          { ...summarizeTerminal(current), cwd: current.cwd ?? child.cwd },
+          message,
+          signal,
+        ),
+      );
     },
   });
 
