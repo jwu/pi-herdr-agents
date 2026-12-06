@@ -9,7 +9,13 @@ import {
   type AgentProfile,
 } from '@johnnywu/pi-agent-profiles';
 import { childPiArgs, type AgentScope } from './agent-profiles.ts';
-import { sendWithMailbox, type RemoteMailboxWriter } from './hc-mailbox.ts';
+import {
+  inboxPausedLabelKey,
+  markParentInterrupt,
+  sendWithMailbox,
+  takePendingMail,
+  type RemoteMailboxWriter,
+} from './hc-mailbox.ts';
 import {
   agentLabel,
   HcClient,
@@ -492,7 +498,7 @@ export function registerHcTools(
     name: 'hc_renew',
     label: 'HC Renew Child',
     description:
-      'Start a fresh Pi session in a finished direct child and send it a new task. The child keeps its terminal, address, pane, agent, and model, but not its previous conversation. Only an idle or done child can be renewed. Returns once the task is delivered, like hc_subagent.',
+      'Start a fresh Pi session in a finished direct child and send it a new task. The child keeps its terminal, address, pane, agent, and model, but not its previous conversation. Only an idle or done child can be renewed. Messages still queued for the child are removed so the new session starts with the new task alone; returned_messages lists them so you can resend what still matters. Returns once the task is delivered, like hc_subagent.',
     promptSnippet: 'Reuse a finished child for a new task in a fresh session',
     promptGuidelines: [delegationGuideline],
     parameters: Type.Object({ target: childParam, task: taskParam }),
@@ -516,6 +522,11 @@ export function registerHcTools(
         );
       }
 
+      // Mail queued for the previous task would otherwise reach the new session before or beside
+      // its task. Return it to the parent instead.
+      const stale = await takePendingMail(hc, child.address, inboxRoot);
+      const returned = stale.length ? { returned_messages: stale } : {};
+
       // hc send wraps text in a message tag, which Pi would not treat as a command. Keys reach
       // the editor as typed.
       await hc.command('keys', ['--', child.address, '/', 'n', 'e', 'w', 'enter']);
@@ -533,6 +544,7 @@ export function registerHcTools(
             reason:
               'The child did not start a new session. Inspect its terminal with hc_read; its editor may have held a draft.',
           },
+          ...returned,
           next: delegationNext,
         });
       }
@@ -540,6 +552,7 @@ export function registerHcTools(
       return result({
         ...started,
         terminal: started.terminal ?? summarizeTerminal(current),
+        ...returned,
         next: delegationNext,
       });
     },
@@ -634,6 +647,7 @@ export function registerHcTools(
         target: terminal.address,
         state: terminal.state,
         status: terminal.status?.state ?? null,
+        ...(terminal.labels?.[inboxPausedLabelKey] === '1' && { inbox: 'paused' }),
       };
       const screen = async () =>
         (await hc.command<{ text: string }>('read', ['--lines', '0', '--', terminal.address])).text;
@@ -669,7 +683,7 @@ export function registerHcTools(
     name: 'hc_stop',
     label: 'HC Stop Child',
     description:
-      'Stop a direct child. interrupt ends its current turn and keeps it running. kill ends its program; remove the terminal afterwards with hc_rm.',
+      'Stop a direct child. interrupt ends its current turn and keeps it running; the child then starts on messages you send it with hc_send. kill ends its program; remove the terminal afterwards with hc_rm.',
     promptSnippet: 'Interrupt or kill a child',
     parameters: Type.Object({
       target: childParam,
@@ -680,7 +694,25 @@ export function registerHcTools(
     async execute(_id, { target, action }, signal) {
       const hc = client(signal);
       const child = await directChild(hc, target);
-      return result(await hc.command(action, ['--', child.address]));
+      if (action === 'kill') return result(await hc.command(action, ['--', child.address]));
+      // Without the notice the child treats the stop key as a human Esc and pauses its mailbox.
+      // A child that does not publish a mailbox gets the stop key alone.
+      const withdraw = await markParentInterrupt(hc, child.address, address, inboxRoot).catch(
+        () => undefined,
+      );
+      let keep = false;
+      try {
+        const outcome = await hc.command<{ outcome?: string } | null>(action, [
+          '--',
+          child.address,
+        ]);
+        // A run still aborting after hc's watch can settle later and consume the notice. hc also
+        // reports an idle Pi as stopped; the child clears that notice when its next run starts.
+        keep = outcome?.outcome === 'stopped' || outcome?.outcome === 'still_working';
+        return result(outcome);
+      } finally {
+        if (!keep) await withdraw?.().catch(() => {});
+      }
     },
   });
 

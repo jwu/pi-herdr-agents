@@ -16,8 +16,11 @@ import {
   hcMessageType,
   inboxLabelKey,
   inboxPathLabelKey,
+  inboxPausedLabelKey,
+  markParentInterrupt,
   registerHcMailbox,
   sendWithMailbox,
+  takePendingMail,
 } from '../extensions/hc-mailbox.ts';
 
 const coreId = 'a'.repeat(32);
@@ -187,6 +190,11 @@ function load(root: string) {
     },
     queue: (body: string, from = 't6') =>
       sendWithMailbox(hc, terminal.address, from, body, { root }),
+    markInterrupt: (from = sender) => markParentInterrupt(hc, terminal.address, from, root),
+    takePending: () => takePendingMail(hc, terminal.address, root),
+    setLabel: (key: string, value: string) => {
+      (terminal.labels as Record<string, string>)[key] = value;
+    },
     receive: async (from: string, fromMachine?: string) => {
       const id = randomUUID();
       const sentAt = Date.now();
@@ -646,10 +654,13 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
     expect(labels).toEqual([
       `${inboxLabelKey}=2`,
       `${inboxPathLabelKey}=${inboxPath}`,
+      `${inboxPausedLabelKey}=`,
       `${inboxLabelKey}=2`,
       `${inboxPathLabelKey}=${inboxPath}`,
+      `${inboxPausedLabelKey}=`,
       `${inboxLabelKey}=`,
       `${inboxPathLabelKey}=`,
+      `${inboxPausedLabelKey}=`,
     ]);
     await expect(stat(dir)).rejects.toHaveProperty('code', 'ENOENT');
   });
@@ -760,6 +771,26 @@ test('an idle handoff dropped by Esc is eligible again after the next user messa
   });
 });
 
+test('a replacement session clears the paused label that a reloaded extension cannot track', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hc-mailbox-'));
+  const inbox = join(root, '.pi', 'herdr-inbox');
+  try {
+    const previous = load(inbox);
+    await previous.emit('session_start');
+    previous.setIdle(true);
+    await previous.emit('agent_settled', { aborted: true });
+    expect(previous.labels.at(-1)).toBe(`${inboxPausedLabelKey}=1`);
+    await previous.emit('session_shutdown', { reason: 'new' });
+    // Pi loads a fresh extension instance for the new session.
+    const next = load(inbox);
+    await next.emit('session_start', { reason: 'new' });
+    expect(next.labels).toContain(`${inboxPausedLabelKey}=`);
+    await next.emit('session_shutdown', { reason: 'quit' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('a replacement session can idle-start with mail left paused by Esc', async () => {
   await withMailbox(async ({ queue, setIdle, emit, widgetText, widgetCalls, submissions }) => {
     const { id } = await queue('Paused report');
@@ -777,6 +808,109 @@ test('a replacement session can idle-start with mail left paused by Esc', async 
       hcMessageIds: [id],
       hcMessages: [{ id, from: 't6' }],
     });
+  });
+});
+
+test('Esc publishes the paused inbox label and a user message clears it', async () => {
+  await withMailbox(async ({ queue, setIdle, emit, labels, setLabel, widgetText }) => {
+    await queue('Report');
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    expect(widgetText()).toBe('Herdr Inbox (1) | paused');
+    expect(labels.at(-1)).toBe(`${inboxPausedLabelKey}=1`);
+
+    setLabel(inboxPausedLabelKey, '1');
+    expect(await queue('Correction', sender)).toEqual({
+      target: 't5',
+      queued: true,
+      id: expect.any(String),
+      inbox: 'paused',
+      note: expect.stringContaining('not on its own'),
+    });
+
+    // A second abort does not publish the same value again.
+    const published = labels.length;
+    await emit('agent_settled', { aborted: true });
+    expect(labels).toHaveLength(published);
+    await emit('message_end', { message: { role: 'user' } });
+    await until(() => labels.at(-1) === `${inboxPausedLabelKey}=`);
+  });
+});
+
+test('a parent interrupt does not pause the mailbox, and the redirect starts a run', async () => {
+  await withMailbox(async ({ dir, queue, setIdle, emit, labels, markInterrupt, submissions }) => {
+    await markInterrupt();
+    const { id } = await queue('Redirect', sender);
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    expect(labels).not.toContain(`${inboxPausedLabelKey}=1`);
+    await until(() => submissions.length === 1);
+    expect(await readdir(dir)).toEqual([expect.stringContaining(id)]);
+    expect(submissions[0]?.[0].details).toEqual({
+      hcMessageIds: [id],
+      hcMessages: [{ id, from: sender }],
+    });
+  });
+});
+
+test.each([
+  ['another sender', { from: 't6', at: 0 }],
+  ['an expired notice', { from: sender, at: -61_000 }],
+  ['a malformed notice', null],
+])('an interrupt notice from %s still pauses the mailbox', async (_case, notice) => {
+  await withMailbox(async ({ dir, queue, setIdle, emit, widgetText, submissions }) => {
+    await writeFile(
+      join(dir, 'parent-interrupt.json'),
+      notice ? JSON.stringify({ ...notice, at: Date.now() + notice.at }) : '{',
+    );
+    await queue('Report', sender);
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    expect(widgetText()).toBe('Herdr Inbox (1) | paused');
+    expect(await readdir(dir)).toHaveLength(1);
+    expect(submissions).toEqual([]);
+  });
+});
+
+test('a notice left by interrupting an idle child is cleared when its next run starts', async () => {
+  await withMailbox(async ({ dir, markInterrupt, setIdle, emit, queue, widgetText }) => {
+    // hc reports stopped for an idle Pi, so the notice stays until the next run.
+    await markInterrupt();
+    await emit('agent_start');
+    expect(await readdir(dir)).toEqual([]);
+    await queue('Report');
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    expect(widgetText()).toBe('Herdr Inbox (1) | paused');
+  });
+});
+
+test('a withdrawn interrupt notice leaves a later Esc to pause', async () => {
+  await withMailbox(async ({ dir, markInterrupt, setIdle, emit, queue, widgetText }) => {
+    const withdraw = await markInterrupt();
+    await withdraw();
+    expect(await readdir(dir)).toEqual([]);
+    await queue('Report');
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    expect(widgetText()).toBe('Herdr Inbox (1) | paused');
+  });
+});
+
+test('takePendingMail removes undelivered mail and returns excerpts in queue order', async () => {
+  await withMailbox(async ({ dir, queue, takePending, setIdle, emit }) => {
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    const first = await queue('Old redirect', sender);
+    const long = 'x'.repeat(600);
+    const second = await queue(long);
+    await writeFile(join(dir, 'fresh.tmp'), 'partial');
+    expect(await takePending()).toEqual([
+      { id: first.id, from: sender, excerpt: 'Old redirect' },
+      { id: second.id, from: 't6', excerpt: `${'x'.repeat(500)}…`, truncated: true },
+    ]);
+    expect(await readdir(dir)).toEqual(['fresh.tmp']);
+    expect(await takePending()).toEqual([]);
   });
 });
 

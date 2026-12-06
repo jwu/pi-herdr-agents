@@ -79,15 +79,17 @@ Give a finished child a new task in a fresh Pi session. The extension types `/ne
 | `target` | Required. A managed direct child whose status is `idle` or `done`. Interrupt a working child with `hc_stop` first. |
 | `task` | Required. The task for the new session. |
 
+Before typing `/new`, `hc_renew` removes messages still queued in the child’s mailbox, so the new session starts with its task alone. The result lists them in `returned_messages`, each with its `id`, `from`, and an `excerpt` of up to 500 characters marked `truncated` when cut, so the parent can resend what still matters. An interactive `/new` keeps queued mail.
+
 The `pi-herdr-agents.session` label, updated at each session start, lets `hc_renew` confirm that `/new` took effect. If the child’s editor holds a draft, the typed `/new` joins it and no new session starts; `hc_renew` then reports `first_message.sent: false`. To change the agent or model, close the child with `hc_rm` and start another.
 
 ### `hc_send`
 
-Queue a message for the parent, a direct child, a sibling, or a peer. `hc_send` returns `{"target": "t7", "queued": true, "id": "…"}` once the message is stored on the recipient's machine. A queued message needs no retry. Every recipient must run this version of pi-herdr-agents. Cross-machine messages use Herdr Core's `hc file write --on` command with the recipient's absolute mailbox path. The sender checks that the path names the target terminal and its Herdr Core.
+Queue a message for the parent, a direct child, a sibling, or a peer. `hc_send` returns `{"target": "t7", "queued": true, "id": "…"}` once the message is stored on the recipient's machine. A queued message needs no retry. When Esc has paused the recipient's mailbox, the result adds `"inbox": "paused"` and a `note`: the message waits until the recipient's user sends input or it starts a new session. Every recipient must run this version of pi-herdr-agents. Cross-machine messages use Herdr Core's `hc file write --on` command with the recipient's absolute mailbox path. The sender checks that the path names the target terminal and its Herdr Core.
 
 The recipient handles queued user input first. Mail waits while a dialog is open. An unsent draft can stay in the editor while Pi delivers mail. All HC messages share one queue. During a run, Pi delivers the queued messages in order at the next available turn boundary after any tool calls finish. If mail arrives during run cleanup, Pi can also deliver it before settling. An eligible idle recipient can start a run with a batch of pending messages.
 
-Pi appends mailbox messages directly to the session and clears each file once its entry is committed. Delivered messages use Pi's user-message style with an `[hc-message] from <sender>` label. Remote senders show the recipient’s name for their machine when available, with the sender’s own machine name or a shortened core ID as a fallback. The Herdr Inbox widget above the editor shows how many messages are waiting and whether delivery is pending, paused, or blocked. After Esc aborts a run, mail stays queued and the widget shows it as paused. The next submitted user message lifts the pause, and Pi delivers queued mail at the usual boundaries during that run. Pending mail follows the terminal across `/new`, `/resume`, and `/reload`, which lift the pause. Herdr status checks time out after five seconds. A blocked status or a timeout delays the next check, with a backoff of up to 30 seconds. A normal Pi exit clears the inbox, and startup removes inboxes for closed terminals on the same Herdr Core.
+Pi appends mailbox messages directly to the session and clears each file once its entry is committed. Delivered messages use Pi's user-message style with an `[hc-message] from <sender>` label. Remote senders show the recipient’s name for their machine when available, with the sender’s own machine name or a shortened core ID as a fallback. The Herdr Inbox widget above the editor shows how many messages are waiting and whether delivery is pending, paused, or blocked. After Esc aborts a run, mail stays queued and the widget shows it as paused. The next submitted user message lifts the pause, and Pi delivers queued mail at the usual boundaries during that run. Pending mail follows the terminal across `/new`, `/resume`, and `/reload`, which lift the pause. While paused, the terminal carries the `pi-herdr-agents.inbox-paused=1` label. A parent's `hc_stop` interrupt does not pause the child's mailbox. Herdr status checks time out after five seconds. A blocked status or a timeout delays the next check, with a backoff of up to 30 seconds. A normal Pi exit clears the inbox, and startup removes inboxes for closed terminals on the same Herdr Core.
 
 When a message to a sibling cannot be queued, for example because the sibling has exited, the tool fails and the extension tries to queue a notice for the parent.
 
@@ -126,7 +128,7 @@ The transcript holds the last user and assistant text messages on the current br
 
 The screen shows what the transcript does not: approval dialogs, an unsent draft, and a reply in progress. Pi draws a full-screen interface, so the screen holds no scrollback. A history read would only scroll Pi's view, so `hc_read` never requests one.
 
-Every result has `target`, `state`, `status`, and `source`, which names what was read. A transcript result adds `session_file` and `messages`, and a `hint` when the target is `blocked` or in `error`. A screen result adds `text`, and `fallback_reason` when `auto` could not read the transcript.
+Every result has `target`, `state`, `status`, and `source`, which names what was read, and `inbox: "paused"` while Esc has paused the target's mailbox. A transcript result adds `session_file` and `messages`, and a `hint` when the target is `blocked` or in `error`. A screen result adds `text`, and `fallback_reason` when `auto` could not read the transcript.
 
 ### `hc_stop`
 
@@ -136,6 +138,8 @@ Stop a managed direct child.
 | --- | --- |
 | `target` | Required. A managed direct child. |
 | `action` | Required. `interrupt` stops its current turn. `kill` ends its program. |
+
+Before pressing the stop key, `interrupt` leaves a notice in the child's mailbox. When the run stops, the child treats the abort as its parent's, not as a human Esc: its mailbox stays unpaused, so messages sent with `hc_send` start its next run. The notice names the parent and expires after a minute. `hc_stop` withdraws it when the child exits or does not report its status. hc reports an idle child as `stopped` too; the child then clears the unused notice when its next run starts, so a later Esc still pauses. A child on an older version gets the stop key alone.
 
 ### `hc_rm`
 

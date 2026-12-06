@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `hc_stop` with `interrupt` no longer leaves the child's mailbox paused. The parent leaves a notice in the child's mailbox before pressing the stop key, so messages sent with `hc_send` start the child's next run. Esc pressed by a human still pauses.
+- A paused mailbox publishes the `pi-herdr-agents.inbox-paused` label. `hc_send` and `hc_read` report `inbox: "paused"` for such a recipient.
+- `hc_renew` removes messages still queued for the child before typing `/new` and returns them in `returned_messages`, so they no longer reach the new session before or beside its task.
+
 ## 0.12.0
 
 - Deliver all Herdr inbox messages in queue order at the next available turn boundary, or start a run when the recipient is idle. This includes child reports, peer messages, automatic notices, and mail queued before upgrading. Delivered messages show the sender without a delivery mode.

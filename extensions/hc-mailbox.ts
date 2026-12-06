@@ -22,6 +22,8 @@ import {
 
 export const inboxLabelKey = 'pi-herdr-agents.inbox';
 export const inboxPathLabelKey = 'pi-herdr-agents.inbox-path';
+/** Set to 1 while Esc has paused mailbox-triggered runs, so senders can tell. */
+export const inboxPausedLabelKey = 'pi-herdr-agents.inbox-paused';
 export const hcMessageType = 'hc-message';
 const inboxVersion = '2';
 const inboxRoot = join(homedir(), '.pi', 'herdr-inbox');
@@ -35,6 +37,10 @@ const statusTimeout = 5_000;
 const machineRefreshInterval = 60_000;
 const maxStatusDelay = 30_000;
 const staleTempAge = 10 * 60_000;
+// Written by the parent's hc_stop before it presses the stop key. It is not mail.
+const interruptMarker = 'parent-interrupt.json';
+const interruptMarkerAge = 60_000;
+const returnedExcerptLength = 500;
 
 interface PendingMail {
   id: string;
@@ -77,23 +83,8 @@ function labelPath(dir: string) {
   return dir.split(sep).join('/');
 }
 
-export async function sendWithMailbox(
-  hc: HcClient,
-  target: string,
-  from: string,
-  message: string,
-  {
-    fromMachine,
-    root = inboxRoot,
-    signal,
-    writeRemote = writeRemoteFile,
-  }: {
-    fromMachine?: string;
-    root?: string;
-    signal?: AbortSignal;
-    writeRemote?: RemoteMailboxWriter;
-  } = {},
-) {
+/** Look up and validate the mailbox that a recipient terminal publishes. */
+async function resolveInbox(hc: HcClient, target: string, root: string) {
   const terminal = await hc.get(target);
   const [address, machine, localAddress] = addressPattern.exec(target) ?? [];
   if (address !== target || !localAddress || terminal.address !== target) {
@@ -131,7 +122,38 @@ export async function sendWithMailbox(
       `${target} reports an inbox path outside its expected local mailbox directory.`,
     );
   }
+  return { terminal, machine, path, localDir };
+}
 
+async function writeAtomically(dir: string, name: string, data: string) {
+  const temporary = join(dir, `${name}.tmp`);
+  try {
+    await writeFile(temporary, data, { flag: 'wx', mode: 0o600 });
+    await rename(temporary, join(dir, name));
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+export async function sendWithMailbox(
+  hc: HcClient,
+  target: string,
+  from: string,
+  message: string,
+  {
+    fromMachine,
+    root = inboxRoot,
+    signal,
+    writeRemote = writeRemoteFile,
+  }: {
+    fromMachine?: string;
+    root?: string;
+    signal?: AbortSignal;
+    writeRemote?: RemoteMailboxWriter;
+  } = {},
+) {
+  const { terminal, machine, path, localDir } = await resolveInbox(hc, target, root);
   signal?.throwIfAborted();
   lastTimestampMicros = Math.max(
     Math.round((performance.timeOrigin + performance.now()) * 1_000),
@@ -153,21 +175,81 @@ export async function sendWithMailbox(
     if (machine) {
       await writeRemote(['file', 'write', '--on', machine, `${path}/${name}.json`], json, signal);
     } else {
-      const temporary = join(localDir, `${name}.tmp`);
-      try {
-        await writeFile(temporary, json, { flag: 'wx', mode: 0o600 });
-        await rename(temporary, join(localDir, `${name}.json`));
-      } catch (error) {
-        await rm(temporary, { force: true }).catch(() => {});
-        throw error;
-      }
+      await writeAtomically(localDir, `${name}.json`, json);
     }
   } catch (error) {
     throw new Error(
       `Could not queue a message for ${target}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return { target, queued: true, id } as const;
+  if (terminal.labels?.[inboxPausedLabelKey] !== '1') return { target, queued: true, id } as const;
+  return {
+    target,
+    queued: true,
+    id,
+    inbox: 'paused',
+    note: 'The recipient’s inbox is paused because its last run was stopped with Esc in its terminal. It delivers queued messages after its user sends input or it starts a new session, not on its own.',
+  } as const;
+}
+
+/**
+ * Tell a local child that its parent is about to press the stop key, so the aborted run does not
+ * pause its mailbox as a human Esc would. Returns a function that withdraws the notice.
+ */
+export async function markParentInterrupt(
+  hc: HcClient,
+  target: string,
+  from: string,
+  root = inboxRoot,
+) {
+  const { machine, localDir } = await resolveInbox(hc, target, root);
+  if (machine) throw new Error(`${target} is on another machine.`);
+  await writeAtomically(localDir, interruptMarker, JSON.stringify({ from, at: Date.now() }));
+  return () => rm(join(localDir, interruptMarker), { force: true });
+}
+
+export interface ReturnedMail {
+  id: string;
+  from: string;
+  excerpt: string;
+  truncated?: true;
+}
+
+/**
+ * Remove a local recipient's undelivered mail and return a summary of it. A recipient that does not
+ * publish a mailbox has none.
+ */
+export async function takePendingMail(
+  hc: HcClient,
+  target: string,
+  root = inboxRoot,
+): Promise<ReturnedMail[]> {
+  const terminal = await hc.get(target);
+  if (!terminal.labels?.[inboxPathLabelKey]) return [];
+  const { machine, localDir } = await resolveInbox(hc, target, root);
+  if (machine) throw new Error(`${target} is on another machine.`);
+  const names = (await readdir(localDir).catch(() => [])).filter((name) => filePattern.test(name));
+  const returned: ReturnedMail[] = [];
+  for (const name of names.sort()) {
+    const [, id, format] = filePattern.exec(name)!;
+    const file = join(localDir, name);
+    const mail = await readMail(file, id!, format!).catch(() => undefined);
+    await rm(file, { force: true });
+    if (!mail) continue;
+    const prefix = `${messagePrefix} ${mail.from}:\n\n`;
+    const body = mail.body.startsWith(prefix) ? mail.body.slice(prefix.length) : mail.body;
+    returned.push(
+      body.length > returnedExcerptLength
+        ? {
+            id,
+            from: mail.from,
+            excerpt: `${body.slice(0, returnedExcerptLength)}…`,
+            truncated: true,
+          }
+        : { id, from: mail.from, excerpt: body },
+    );
+  }
+  return returned;
 }
 
 async function pruneClosedInboxes(hc: HcClient, root: string, ownInbox: string, address: string) {
@@ -265,10 +347,27 @@ export function registerHcMailbox(
   const hc = new HcClient(pi.exec.bind(pi));
   let prompts = 0;
   let idlePaused = false;
+  let publishedPaused = false;
+  let pausedLabel: Promise<void> = Promise.resolve();
   let run = 0;
+  // Labels are set in order so a quick pause and resume cannot leave the wrong value behind.
+  const publishPaused = () => {
+    if (publishedPaused === idlePaused) return pausedLabel;
+    publishedPaused = idlePaused;
+    const value = idlePaused ? '1' : '';
+    pausedLabel = pausedLabel
+      .then(() => hc.command('label', ['--', address, `${inboxPausedLabelKey}=${value}`]))
+      .then(
+        () => {},
+        () => {},
+      );
+    return pausedLabel;
+  };
   let mailbox:
     | {
         scan: (reason: Scan) => Promise<BoundaryResult | undefined>;
+        takeParentInterrupt: () => Promise<boolean>;
+        clearParentInterrupt: () => Promise<void>;
         refreshWidget: () => void;
         wake: (resetBackoff?: boolean) => void;
         close: (quit: boolean) => Promise<void>;
@@ -524,11 +623,16 @@ export function registerHcMailbox(
         );
       },
     );
+    // Pi reloads extensions for a replacement session, so this instance cannot know whether the
+    // previous one left the paused label set. Clear it along with publishing the mailbox.
+    await pausedLabel;
+    publishedPaused = false;
     await hc.command('label', [
       '--',
       address,
       `${inboxLabelKey}=${inboxVersion}`,
       `${inboxPathLabelKey}=${labelPath(dir)}`,
+      `${inboxPausedLabelKey}=`,
     ]);
 
     // Periodic scans also cover native Pi dialogs and missed file notifications.
@@ -544,6 +648,24 @@ export function registerHcMailbox(
     const timer = setInterval(wake, scanInterval).unref();
     mailbox = {
       scan,
+      async takeParentInterrupt() {
+        const file = join(dir, interruptMarker);
+        const data = await readFile(file, 'utf8').catch(() => undefined);
+        if (data === undefined) return false;
+        await rm(file, { force: true });
+        try {
+          const { from, at } = JSON.parse(data);
+          const age = Date.now() - at;
+          return (
+            !!terminal.parent && from === terminal.parent && age >= 0 && age < interruptMarkerAge
+          );
+        } catch {
+          return false;
+        }
+      },
+      async clearParentInterrupt() {
+        await rm(join(dir, interruptMarker), { force: true });
+      },
       refreshWidget: updateWidget,
       wake,
       async close(quit) {
@@ -558,6 +680,7 @@ export function registerHcMailbox(
               address,
               `${inboxLabelKey}=`,
               `${inboxPathLabelKey}=`,
+              `${inboxPausedLabelKey}=`,
             ]);
           } finally {
             await tail;
@@ -580,8 +703,11 @@ export function registerHcMailbox(
     prompts = Math.max(0, prompts - 1);
     mailbox?.wake(true);
   });
-  pi.on('agent_start', () => {
+  pi.on('agent_start', async () => {
     run++;
+    // hc reports an interrupt of an idle Pi as stopped too, and that leaves its notice behind.
+    // A notice written during this run comes later, so a human Esc in this run still pauses.
+    await mailbox?.clearParentInterrupt().catch(() => {});
   });
   pi.on('turn_start', async () => {
     await mailbox?.scan('ack');
@@ -590,14 +716,23 @@ export function registerHcMailbox(
   pi.on('agent_before_settle', (event) => mailbox?.scan(event));
   pi.on('agent_settled', async ({ aborted }) => {
     if (aborted) {
+      // Pause first: an idle scan may already be checking Herdr status.
       idlePaused = true;
       mailbox?.refreshWidget();
+      // A parent that stops its child with hc_stop goes on to redirect it with hc_send, and the
+      // child has no user to resume it. Esc pressed by a human still pauses.
+      if (await mailbox?.takeParentInterrupt()) {
+        idlePaused = false;
+        mailbox?.refreshWidget();
+      }
+      await publishPaused();
     }
     await mailbox?.scan({ type: 'settled', run });
   });
   pi.on('message_end', ({ message }) => {
     if (message.role !== 'user') return;
     idlePaused = false;
+    void publishPaused();
     mailbox?.wake();
   });
   pi.on('session_shutdown', async ({ reason }) => {

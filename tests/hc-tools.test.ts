@@ -13,6 +13,7 @@ import {
   hcMessageType,
   inboxLabelKey,
   inboxPathLabelKey,
+  inboxPausedLabelKey,
   type RemoteMailboxWriter,
 } from '../extensions/hc-mailbox.ts';
 import { childSessionDir, registerHcTools } from '../extensions/hc-tools.ts';
@@ -583,6 +584,93 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
     await expect(invoke('hc_send', { target: 't4', message: 'Outside' })).rejects.toThrow(
       'not your parent',
     );
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('hc_stop, hc_read, and hc_renew handle the child mailbox', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
+  const inbox = join(temp, '.pi', 'herdr-inbox');
+  const dir = join(inbox, mailboxCoreId, 't5-123');
+  const marker = join(dir, 'parent-interrupt.json');
+  let outcome = 'stopped';
+  let session = 's1';
+  let paused = false;
+  let markerAtInterrupt: string | undefined;
+  try {
+    await mkdir(dir, { recursive: true });
+    const invoke = register(
+      async (_command, args) => {
+        switch (args[0]) {
+          case 'get':
+            if (args.at(-1) === self.address) return stdout(self);
+            return stdout({
+              ...child,
+              created_ms: 123,
+              status: { app: 'pi', state: 'idle' },
+              labels: {
+                ...inboxLabels(dir),
+                'pi-herdr-agents.session': session,
+                ...(paused && { [inboxPausedLabelKey]: '1' }),
+              },
+            });
+          case 'ls':
+            return stdout({ terminals: [child] });
+          case 'server':
+            return stdout({ core: { id: mailboxCoreId } });
+          case 'interrupt':
+            markerAtInterrupt = await readFile(marker, 'utf8');
+            return stdout({ key: 'esc', outcome });
+          case 'keys':
+            session = 's2';
+            return stdout({});
+          case 'send':
+            return stdout({ started: true, turn: 1 });
+          case 'read':
+            return stdout({ text: '' });
+          default:
+            throw new Error(`Unexpected ${args[0]}`);
+        }
+      },
+      workspace,
+      '',
+      inbox,
+    );
+
+    // A stopped run consumes the notice when it settles, so hc_stop leaves it in place.
+    expect((await invoke('hc_stop', { target: 't5', action: 'interrupt' })).details).toEqual({
+      key: 'esc',
+      outcome: 'stopped',
+    });
+    expect(JSON.parse(markerAtInterrupt!)).toEqual({ from: 't2', at: expect.any(Number) });
+    expect(await readdir(dir)).toEqual(['parent-interrupt.json']);
+    await rm(marker);
+    // A slow abort can still settle after hc stops watching.
+    outcome = 'still_working';
+    await invoke('hc_stop', { target: 't5', action: 'interrupt' });
+    expect(await readdir(dir)).toEqual(['parent-interrupt.json']);
+    await rm(marker);
+    markerAtInterrupt = undefined;
+    outcome = 'exited';
+    await invoke('hc_stop', { target: 't5', action: 'interrupt' });
+    expect(markerAtInterrupt).toBeString();
+    expect(await readdir(dir)).toEqual([]);
+
+    paused = true;
+    expect((await invoke('hc_read', { target: 't5', source: 'screen' })).details).toMatchObject({
+      inbox: 'paused',
+    });
+    expect((await invoke('hc_send', { target: 't5', message: 'Redirect' })).details).toMatchObject({
+      queued: true,
+      inbox: 'paused',
+    });
+    const { details } = await invoke('hc_renew', { target: 't5', task: 'Next unit' });
+    expect(details).toMatchObject({
+      first_message: { sent: true },
+      returned_messages: [{ id: expect.any(String), from: 't2', excerpt: 'Redirect' }],
+    });
+    expect(await readdir(dir)).toEqual([]);
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
