@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.1
 
 - `hc_stop` with `interrupt` no longer leaves the child's mailbox paused. The parent leaves a notice in the child's mailbox before pressing the stop key, so messages sent with `hc_send` start the child's next run. Esc pressed by a human still pauses.
 - A paused mailbox publishes the `pi-herdr-agents.inbox-paused` label. `hc_send` and `hc_read` report `inbox: "paused"` for such a recipient.
