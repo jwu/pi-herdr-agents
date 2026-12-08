@@ -252,6 +252,7 @@ test('hc_subagent resolves an agent in the parent workspace and enables the HC r
         'systemPrompt: replace-all',
         'models: test/default, test/model-*',
         'thinking: high',
+        'thinkingLevels: medium, high',
         'tools: read, subagent',
         'maxDepth: 0',
         '---',
@@ -274,7 +275,7 @@ test('hc_subagent resolves an agent in the parent workspace and enables the HC r
           '--model',
           'test/model-custom',
           '--thinking',
-          'high',
+          'medium',
           '--tools',
           'read,subagent,hc_subagent,hc_renew,hc_read,hc_stop,hc_rm,hc_send,hc_agents',
         ]);
@@ -294,10 +295,19 @@ test('hc_subagent resolves an agent in the parent workspace and enables the HC r
         model: 'other/model',
       }),
     ).rejects.toThrow('Model "other/model" is not allowed');
+    await expect(
+      invoke('hc_subagent', {
+        name: 'review',
+        agent: 'hc-test-reviewer',
+        task: 'Review the change',
+        thinking: 'xhigh',
+      }),
+    ).rejects.toThrow('Thinking level "xhigh" is not allowed');
     const output = await invoke('hc_subagent', {
       name: 'review',
       agent: 'hc-test-reviewer',
       model: 'test/model-custom',
+      thinking: 'medium',
       task: 'Review the change',
       cwd: 'child',
     });

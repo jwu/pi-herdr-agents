@@ -5,6 +5,7 @@ import {
   narrowAllowedAgents,
   parseAgentProfile,
   type AgentProfile,
+  type ThinkingLevel,
 } from '@johnnywu/pi-agent-profiles';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -54,6 +55,7 @@ export async function childPiArgs(
   agent: AgentProfile | undefined,
   scope?: AgentScope,
   model?: string,
+  thinking?: ThinkingLevel,
 ) {
   // Every child gets the launch flag, which also marks it as started by hc_subagent.
   const allowed = agent?.allowedAgents?.length ? agent.allowedAgents : undefined;
@@ -80,7 +82,8 @@ export async function childPiArgs(
   if (withheld.length) args.push('--exclude-tools', withheld.join(','));
   if (agent?.systemPromptMode === 'replace-all') args.push('--no-context-files');
   if (model) args.push('--model', model);
-  if (agent) args.push('--thinking', agent.thinking);
+  const level = thinking ?? agent?.thinking;
+  if (level) args.push('--thinking', level);
   if (tools.length) args.push('--tools', tools.join(','));
   return args;
 }

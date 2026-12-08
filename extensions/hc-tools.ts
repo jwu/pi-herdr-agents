@@ -6,8 +6,11 @@ import { Type } from 'typebox';
 import {
   loadAgentDefinitions,
   selectAgentModel,
+  selectAgentThinking,
   type AgentProfile,
 } from '@johnnywu/pi-agent-profiles';
+
+const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 import { childPiArgs, type AgentScope } from './agent-profiles.ts';
 import {
   inboxPausedLabelKey,
@@ -183,6 +186,7 @@ export function registerHcTools(
   async function piCommand(
     agent: string | undefined,
     model: string | undefined,
+    thinking: string | undefined,
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
   ) {
@@ -206,6 +210,7 @@ export function registerHcTools(
       }
     }
     const selectedModel = selectAgentModel(profile, model, () => ctx.modelRegistry.getAvailable());
+    const selectedThinking = selectAgentThinking(profile, thinking);
     const lookup = await pi.exec(process.platform === 'win32' ? 'where.exe' : 'which', ['pi'], {
       signal,
       timeout: 5_000,
@@ -214,7 +219,12 @@ export function registerHcTools(
     if (lookup.code !== 0 || !executable || !isAbsolute(executable)) {
       throw new Error('Could not find the Pi executable on PATH.');
     }
-    return [executable, '-e', extensionPath, ...(await childPiArgs(profile, scope, selectedModel))];
+    return [
+      executable,
+      '-e',
+      extensionPath,
+      ...(await childPiArgs(profile, scope, selectedModel, selectedThinking)),
+    ];
   }
 
   async function tabLabels(hc: HcClient, tab: Tab) {
@@ -402,6 +412,15 @@ export function registerHcTools(
             'Model ID or provider/model. It must be allowed by the agent definition, whose first model is the default.',
         }),
       ),
+      thinking: Type.Optional(
+        Type.Union(
+          thinkingLevels.map((level) => Type.Literal(level)),
+          {
+            description:
+              'Thinking level. It must be in the agent definition’s thinkingLevels if listed. Defaults to its thinking level.',
+          },
+        ),
+      ),
       cwd: Type.Optional(
         Type.String({
           description:
@@ -436,7 +455,7 @@ export function registerHcTools(
     }),
     async execute(
       _id,
-      { name, agent, task, model, cwd, tab = 'hidden', labels = {} },
+      { name, agent, task, model, thinking, cwd, tab = 'hidden', labels = {} },
       signal,
       _onUpdate,
       ctx,
@@ -451,7 +470,7 @@ export function registerHcTools(
         }
         return ['--label', `${key}=${value}`];
       });
-      const command = await piCommand(agent, model, signal, ctx);
+      const command = await piCommand(agent, model, thinking, signal, ctx);
       const childCwd = resolve(ctx.cwd, cwd ?? '.');
       const sessionDir = childSessionDir(ctx.sessionManager.getSessionDir(), ctx.cwd, childCwd);
       if (sessionDir) command.push('--session-dir', sessionDir);

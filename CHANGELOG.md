@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `hc_subagent` accepts an optional `thinking` level that replaces the profile default. Profiles can list the levels a caller may select with `thinkingLevels`, whose first entry is the default when `thinking` is omitted. Requires `@johnnywu/pi-agent-profiles` 0.5.0.
+
 ## 0.12.1
 
 - `hc_stop` with `interrupt` no longer leaves the child's mailbox paused. The parent leaves a notice in the child's mailbox before pressing the stop key, so messages sent with `hc_send` start the child's next run. Esc pressed by a human still pauses.
