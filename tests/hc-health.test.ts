@@ -66,6 +66,23 @@ async function readNotice(dir: string) {
   return JSON.parse(await readFile(join(dir, files[0]!), 'utf8'));
 }
 
+// silent_done is queued without blocking settlement, so wait for it.
+async function waitForNotices(dir: string, count: number) {
+  const deadline = performance.now() + 1_000;
+  let files: string[] = [];
+  while (performance.now() < deadline) {
+    files = (await readdir(dir)).filter((name) => name.endsWith('.json')).sort();
+    if (files.length >= count) break;
+    await Bun.sleep(10);
+  }
+  expect(files).toHaveLength(count);
+  return Promise.all(
+    files.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8'))),
+  );
+}
+
+const stopped = { messages: [{ role: 'assistant', stopReason: 'stop' }] };
+
 const failed = {
   role: 'assistant',
   stopReason: 'error',
@@ -108,16 +125,14 @@ test('a thinking-only stop without a parent report queues a silent_done notice',
     });
     expect(await readdir(dir)).toHaveLength(0);
     await emit('agent_settled', { aborted: false });
-    expect(await readNotice(dir)).toMatchObject({
-      from: 't5',
-      body: expect.stringContaining('[silent_done]'),
-    });
+    expect(await waitForNotices(dir, 1)).toMatchObject([
+      { from: 't5', body: expect.stringContaining('[silent_done]') },
+    ]);
   });
 });
 
 test('a parent report suppresses silent_done across continuations of the same run', async () => {
   await withInbox(async ({ emit, onParentReport }, dir) => {
-    const stopped = { messages: [{ role: 'assistant', stopReason: 'stop' }] };
     await emit('agent_start');
     onParentReport();
     await emit('agent_end', { messages: [failed] });
@@ -129,13 +144,38 @@ test('a parent report suppresses silent_done across continuations of the same ru
     await emit('agent_start');
     await emit('agent_end', stopped);
     await emit('agent_settled', { aborted: false });
-    expect(await readNotice(dir)).toMatchObject({ body: expect.stringContaining('[silent_done]') });
+    expect(await waitForNotices(dir, 1)).toMatchObject([
+      { body: expect.stringContaining('[silent_done]') },
+    ]);
+  });
+});
+
+test('silent_done is sent once until the child reports to its parent again', async () => {
+  await withInbox(async ({ emit, onParentReport }, dir) => {
+    const silentRun = async () => {
+      await emit('agent_start');
+      await emit('agent_end', stopped);
+      await emit('agent_settled', { aborted: false });
+    };
+    await silentRun();
+    await waitForNotices(dir, 1);
+    await silentRun();
+    await Bun.sleep(50);
+    await waitForNotices(dir, 1);
+
+    await emit('agent_start');
+    onParentReport();
+    await emit('agent_end', stopped);
+    await emit('agent_settled', { aborted: false });
+    await silentRun();
+    const notices = await waitForNotices(dir, 2);
+    expect(notices[1]).toMatchObject({ body: expect.stringContaining('[silent_done]') });
   });
 });
 
 test('an interrupted run sends no final notice', async () => {
   await withInbox(async ({ emit }, dir) => {
-    for (const message of [failed, { role: 'assistant', stopReason: 'stop' }]) {
+    for (const message of [failed, stopped.messages[0]]) {
       await emit('agent_start');
       await emit('agent_end', { messages: [message] });
       await emit('agent_settled', { aborted: true });

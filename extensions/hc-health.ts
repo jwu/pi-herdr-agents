@@ -59,6 +59,9 @@ export function registerHcHealth(
 
   let lastRun: readonly unknown[] = [];
   let reportedToParent = false;
+  // One silent_done per gap between parent reports, so runs a human starts in the child's pane
+  // or replies to siblings do not wake the parent again and again.
+  let silentNoticeSent = false;
   pi.on('agent_start', () => {
     lastRun = [];
   });
@@ -73,9 +76,11 @@ export function registerHcHealth(
     reportedToParent = false;
     if (aborted) return;
     if (error) await report(`stopped with an error and cannot report on its own:\n\n${error}`);
-    else if (missingReport) {
-      await report(
-        '[silent_done] finished its run without reporting to its parent with hc_send. Read its transcript with hc_read.',
+    else if (missingReport && !silentNoticeSent) {
+      silentNoticeSent = true;
+      // Not awaited, so Pi reports the child as done without waiting for hc.
+      void report(
+        '[silent_done] finished its run without reporting to its parent with hc_send. Read its transcript with hc_read. No further silent_done notice is sent until it reports to its parent.',
       );
     }
   });
@@ -87,5 +92,6 @@ export function registerHcHealth(
 
   return () => {
     reportedToParent = true;
+    silentNoticeSent = false;
   };
 }

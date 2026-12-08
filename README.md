@@ -37,7 +37,7 @@ Children store their Pi sessions in an `hc-children` subdirectory, so they stay 
 
 ## Automatic notices
 
-The extension messages a child's parent when a run ends in an error after Pi's retries or when Pi waits on a dialog. It also sends a `silent_done` notice when a run ends without interruption and the child did not successfully queue an `hc_send` message to its parent during the run. These notices go to the parent's mailbox through the same path as `hc_send`. A root, or a child whose parent is on another machine, sends no notices.
+The extension messages a child's parent when a run ends in an error after Pi's retries or when Pi waits on a dialog. It also sends a `silent_done` notice when a run ends without interruption and the child did not successfully queue an `hc_send` message to its parent during the run. After one `silent_done`, the child sends no other until it reports to its parent again. These notices go to the parent's mailbox through the same path as `hc_send`. A root, or a child whose parent is on another machine, sends no notices.
 
 ## Tools
 

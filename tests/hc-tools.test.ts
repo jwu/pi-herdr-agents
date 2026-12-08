@@ -577,7 +577,9 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
       () => parentReports++,
     );
     // The parent's mailbox does not exist until the loop below creates it.
-    await expect(invoke('hc_send', { message: 'Undeliverable' })).rejects.toThrow();
+    await expect(invoke('hc_send', { message: 'Undeliverable' })).rejects.toThrow(
+      'Could not queue a message for t1',
+    );
     expect(parentReports).toBe(0);
     expect((await invoke('hc_agents', {})).details).toMatchObject({
       parent: { address: 't1' },
