@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
 
 - A child queues a `silent_done` notice for its parent when a run ends without an error or interruption and without a successful `hc_send` to the parent, for example when the model stops after thinking only. The parent no longer waits on a child that is `done` but never reported. After one notice, the child sends no other until it reports to its parent again.
 
