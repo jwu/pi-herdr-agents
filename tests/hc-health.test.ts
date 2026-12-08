@@ -24,7 +24,7 @@ function load(
     [inboxLabelKey]: '2',
     [inboxPathLabelKey]: join(inboxRoot, coreId, 't1-123').split(sep).join('/'),
   };
-  registerHcHealth(
+  const onParentReport = registerHcHealth(
     {
       exec: async (_command: string, args: string[]) => {
         calls.push(args);
@@ -45,7 +45,7 @@ function load(
     inboxRoot,
   );
   const emit = (name: string, event: unknown = {}) => handlers.get(name)?.(event);
-  return { emit, calls };
+  return { emit, calls, onParentReport };
 }
 
 async function withInbox(run: (inbox: ReturnType<typeof load>, dir: string) => Promise<void>) {
@@ -91,14 +91,56 @@ test('a child queues a final model error notice for its blocked parent', async (
         't5 (reviewer) stopped with an error and cannot report on its own:\n\ncontent_filter: the model refused',
       ),
     });
+  });
+});
+
+test('a thinking-only stop without a parent report queues a silent_done notice', async () => {
+  await withInbox(async ({ emit }, dir) => {
+    await emit('agent_start');
+    await emit('agent_end', {
+      messages: [
+        {
+          role: 'assistant',
+          stopReason: 'stop',
+          content: [{ type: 'thinking', thinking: 'unfinished work' }],
+        },
+      ],
+    });
+    expect(await readdir(dir)).toHaveLength(0);
+    await emit('agent_settled', { aborted: false });
+    expect(await readNotice(dir)).toMatchObject({
+      from: 't5',
+      body: expect.stringContaining('[silent_done]'),
+    });
+  });
+});
+
+test('a parent report suppresses silent_done across continuations of the same run', async () => {
+  await withInbox(async ({ emit, onParentReport }, dir) => {
+    const stopped = { messages: [{ role: 'assistant', stopReason: 'stop' }] };
+    await emit('agent_start');
+    onParentReport();
+    await emit('agent_end', { messages: [failed] });
+    await emit('agent_start');
+    await emit('agent_end', stopped);
+    await emit('agent_settled', { aborted: false });
+    expect(await readdir(dir)).toHaveLength(0);
 
     await emit('agent_start');
-    await emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop' }] });
+    await emit('agent_end', stopped);
     await emit('agent_settled', { aborted: false });
-    await emit('agent_start');
-    await emit('agent_end', { messages: [failed] });
-    await emit('agent_settled', { aborted: true });
-    expect(await readdir(dir)).toHaveLength(1);
+    expect(await readNotice(dir)).toMatchObject({ body: expect.stringContaining('[silent_done]') });
+  });
+});
+
+test('an interrupted run sends no final notice', async () => {
+  await withInbox(async ({ emit }, dir) => {
+    for (const message of [failed, { role: 'assistant', stopReason: 'stop' }]) {
+      await emit('agent_start');
+      await emit('agent_end', { messages: [message] });
+      await emit('agent_settled', { aborted: true });
+    }
+    expect(await readdir(dir)).toHaveLength(0);
   });
 });
 

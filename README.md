@@ -37,7 +37,7 @@ Children store their Pi sessions in an `hc-children` subdirectory, so they stay 
 
 ## Automatic notices
 
-A child whose model fails cannot report with `hc_send`, and parents do not poll. The extension in each child therefore messages its parent on its own when a run ends in an error after Pi's own retries (with the error text, such as a content filter refusal), and when Pi opens a dialog and waits on it. These notices go to the parent's mailbox through the same path as `hc_send`. A root, or a child whose parent is on another machine, sends no notices.
+The extension messages a child's parent when a run ends in an error after Pi's retries or when Pi waits on a dialog. It also sends a `silent_done` notice when a run ends without interruption and the child did not successfully queue an `hc_send` message to its parent during the run. These notices go to the parent's mailbox through the same path as `hc_send`. A root, or a child whose parent is on another machine, sends no notices.
 
 ## Tools
 
@@ -100,7 +100,7 @@ When a message to a sibling cannot be queued, for example because the sibling ha
 
 ### `hc_agents`
 
-List the hc addresses and statuses of this agent, its parent, its direct children, its siblings, and, for a root terminal, its peers. Check a child’s progress when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.
+List the hc addresses and statuses of this agent, its parent, its direct children, its siblings, and, for a root terminal, its peers. Check a child’s progress when the user asks, an automatic notice arrives, or the child has been silent much longer than expected.
 
 | Parameter | Description |
 | --- | --- |
@@ -201,5 +201,5 @@ bun test
 - `extensions/hc-tools.ts` registers the tools, and `extensions/hc-client.ts` runs hc commands and resolves terminal relationships.
 - `extensions/hc-transcript.ts` reads a Pi session file through hc for `hc_read`.
 - `extensions/hc-mailbox.ts` queues messages and delivers them at Pi's turn and run boundaries.
-- `extensions/hc-health.ts` sends a child's automatic error and dialog notices to its parent.
+- `extensions/hc-health.ts` sends a child's automatic notices to its parent.
 - `tests/` covers Pi package loading and tool behavior.
