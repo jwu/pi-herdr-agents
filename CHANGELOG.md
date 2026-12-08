@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 - `hc_subagent` accepts an optional `thinking` level that replaces the profile default. Profiles can list the levels a caller may select with `thinkingLevels`, whose first entry is the default when `thinking` is omitted. Requires `@johnnywu/pi-agent-profiles` 0.5.0.
 
