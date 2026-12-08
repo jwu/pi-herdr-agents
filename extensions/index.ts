@@ -39,9 +39,11 @@ export default function (pi: ExtensionAPI): void {
     };
   };
 
-  registerHcTools(pi, address, fileURLToPath(new URL('./index.ts', import.meta.url)), getScope);
   registerHcMailbox(pi, address);
-  registerHcHealth(pi, address);
+  const onParentReport = registerHcHealth(pi, address);
+  registerHcTools(pi, address, fileURLToPath(new URL('./index.ts', import.meta.url)), getScope, {
+    onParentReport,
+  });
 
   // Every Pi publishes its session so hc_renew can confirm that /new took effect and hc_read can
   // find the transcript. The peer label lets other root Pi sessions discover this one.

@@ -58,7 +58,7 @@ const delegationGuideline =
 const delegationNext =
   'Continue with independent work or end your turn. The child’s report will arrive through your inbox.';
 const childProgressGuideline =
-  'Check a child’s progress only when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.';
+  'Check a child’s progress only when the user asks, an automatic notice arrives, or the child has been silent much longer than expected.';
 type Tab = 'hidden' | 'new' | 'shared' | 'self';
 
 function result<T>(data: T) {
@@ -158,8 +158,15 @@ export function registerHcTools(
   address: string,
   extensionPath: string,
   getScope?: () => AgentScope | undefined,
-  inboxRoot?: string,
-  writeRemote?: RemoteMailboxWriter,
+  {
+    inboxRoot,
+    writeRemote,
+    onParentReport,
+  }: {
+    inboxRoot?: string;
+    writeRemote?: RemoteMailboxWriter;
+    onParentReport?: () => void;
+  } = {},
 ) {
   const client = (signal?: AbortSignal) => new HcClient(pi.exec.bind(pi), signal);
   let sharedLaunch = Promise.resolve();
@@ -608,14 +615,14 @@ export function registerHcTools(
       const core = recipient.address.includes('/') ? await getSenderCore(hc) : undefined;
       const sender = core ? `${core.id}/${address}` : address;
       try {
-        return result(
-          await sendWithMailbox(hc, recipient.address, sender, body, {
-            fromMachine: core?.name,
-            root: inboxRoot,
-            signal,
-            writeRemote,
-          }),
-        );
+        const delivery = await sendWithMailbox(hc, recipient.address, sender, body, {
+          fromMachine: core?.name,
+          root: inboxRoot,
+          signal,
+          writeRemote,
+        });
+        if (recipient.address === family.parent?.address) onParentReport?.();
+        return result(delivery);
       } catch (error) {
         const isSibling = family.siblings.some((sibling) => sibling.address === recipient.address);
         if (signal?.aborted || !isSibling) throw error;

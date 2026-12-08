@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A child queues a `silent_done` notice for its parent when a run ends without an error or interruption and without a successful `hc_send` to the parent, for example when the model stops after thinking only. The parent no longer waits on a child that is `done` but never reported. After one notice, the child sends no other until it reports to its parent again.
+
 ## 0.13.0
 
 - `hc_subagent` accepts an optional `thinking` level that replaces the profile default. Profiles can list the levels a caller may select with `thinkingLevels`, whose first entry is the default when `thinking` is omitted. Requires `@johnnywu/pi-agent-profiles` 0.5.0.

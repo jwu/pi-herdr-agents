@@ -41,6 +41,7 @@ function register(
   sessionDir = '',
   inboxRoot?: string,
   writeRemote?: RemoteMailboxWriter,
+  onParentReport?: () => void,
 ) {
   const tools = new Map<string, ToolDefinition>();
   registerHcTools(
@@ -53,8 +54,7 @@ function register(
     self.address,
     '/package/extensions/index.ts',
     undefined,
-    inboxRoot,
-    writeRemote,
+    { inboxRoot, writeRemote, onParentReport },
   );
   const invoke = (name: string, params: Record<string, unknown>) =>
     tools.get(name)!.execute('test', params, undefined, undefined, {
@@ -89,7 +89,7 @@ test('delegation guidelines explain inbox delivery and discourage polling', () =
   }
   for (const name of ['hc_agents', 'hc_read']) {
     expect(tools.get(name)!.promptGuidelines?.join(' ')).toContain(
-      'only when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.',
+      'only when the user asks, an automatic notice arrives, or the child has been silent much longer than expected.',
     );
   }
 });
@@ -543,6 +543,7 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
   const states = ['blocked', 'done', 'working'];
   const newChild = { ...child, address: 't6' };
   const terminals = [self, sibling, unrelated, child, newChild];
+  let parentReports = 0;
   try {
     const invoke = register(
       async (_command, args) => {
@@ -572,7 +573,14 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
       workspace,
       '',
       inbox,
+      undefined,
+      () => parentReports++,
     );
+    // The parent's mailbox does not exist until the loop below creates it.
+    await expect(invoke('hc_send', { message: 'Undeliverable' })).rejects.toThrow(
+      'Could not queue a message for t1',
+    );
+    expect(parentReports).toBe(0);
     expect((await invoke('hc_agents', {})).details).toMatchObject({
       parent: { address: 't1' },
       children: [{ address: 't5' }, { address: 't6' }],
@@ -590,6 +598,7 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
         body: 'HC agent message from t2:\n\nReport',
       });
       expect(details).toEqual({ target: address, queued: true, id });
+      expect(parentReports).toBe(1);
     }
     await expect(invoke('hc_send', { target: 't4', message: 'Outside' })).rejects.toThrow(
       'not your parent',
