@@ -8,6 +8,7 @@ import { parseAgentProfile } from '@johnnywu/pi-agent-profiles';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { childPiArgs } from '../extensions/agent-profiles.ts';
 import {
   hcMessageType,
@@ -16,7 +17,7 @@ import {
   inboxPausedLabelKey,
   type RemoteMailboxWriter,
 } from '../extensions/hc-mailbox.ts';
-import { childSessionDir, registerHcTools } from '../extensions/hc-tools.ts';
+import { childSessionDir, piSelfCommand, registerHcTools } from '../extensions/hc-tools.ts';
 
 const workspace = process.cwd();
 const executable = process.execPath;
@@ -113,6 +114,67 @@ test('hc_ls returns the CLI listing and includes finished terminals on request',
     ['ls', '--json'],
     ['ls', '--json', '--all'],
   ]);
+});
+
+test('piSelfCommand runs an existing script entry or a compiled Pi', () => {
+  const entry = fileURLToPath(import.meta.url);
+  expect(piSelfCommand(entry, executable)).toEqual([executable, entry]);
+  expect(piSelfCommand('pi.js', executable)).toBeUndefined();
+  expect(piSelfCommand('/$bunfs/root/pi', executable)).toBeUndefined();
+  expect(piSelfCommand(join(entry, 'missing.js'), executable)).toBeUndefined();
+  expect(piSelfCommand(workspace, executable)).toBeUndefined();
+  expect(piSelfCommand(entry, '/opt/node')).toEqual(['/opt/node', entry]);
+  expect(piSelfCommand('/$bunfs/root/pi', '/opt/pi')).toEqual(['/opt/pi']);
+  expect(piSelfCommand('B:/~BUN/root/pi', '/opt/pi.exe')).toEqual(['/opt/pi.exe']);
+  expect(piSelfCommand('', '/opt/node.exe')).toBeUndefined();
+});
+
+test('hc_subagent relaunches the current Pi when PATH has no pi', async () => {
+  const entry = fileURLToPath(import.meta.url);
+  const saved = { entry: process.argv[1], root: process.env.PI_MANAGED_INSTALL_ROOT };
+  process.argv[1] = entry;
+  process.env.PI_MANAGED_INSTALL_ROOT = '/pi/install';
+  const runs: string[][] = [];
+  const invoke = register(async (command, args) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: '', code: 1 };
+    if (args[0] === 'run') runs.push(args);
+    if (args[0] === 'wait') return stdout({ reason: 'status', status: 'idle' });
+    if (args[0] === 'send') return stdout({ started: true, turn: 0 });
+    return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
+  });
+  try {
+    await invoke('hc_subagent', { name: 'review', task: 'Review this' });
+  } finally {
+    process.argv[1] = saved.entry;
+    if (saved.root === undefined) delete process.env.PI_MANAGED_INSTALL_ROOT;
+    else process.env.PI_MANAGED_INSTALL_ROOT = saved.root;
+  }
+  const launch = runs[0].slice(runs[0].indexOf('--') + 1);
+  expect(launch.slice(0, launch.indexOf('-e') + 2)).toEqual([
+    ...(env.length ? [...env, 'PI_MANAGED_INSTALL_ROOT=/pi/install'] : []),
+    executable,
+    entry,
+    '-e',
+    '/package/extensions/index.ts',
+  ]);
+});
+
+test('hc_subagent reports when it can neither find nor relaunch Pi', async () => {
+  const saved = process.argv[1];
+  process.argv[1] = 'pi.js';
+  const calls: string[] = [];
+  const invoke = register(async (command) => {
+    calls.push(command);
+    return { ...stdout(null), stdout: '', code: 1 };
+  });
+  try {
+    await expect(invoke('hc_subagent', { name: 'review', task: 'Review this' })).rejects.toThrow(
+      'Could not find the Pi executable on PATH or relaunch the current Pi.',
+    );
+  } finally {
+    process.argv[1] = saved;
+  }
+  expect(calls).not.toContain('hc');
 });
 
 test('hc_subagent launches an interactive child and waits for idle before sending its task', async () => {

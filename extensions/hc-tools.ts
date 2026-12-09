@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Type } from 'typebox';
@@ -153,6 +154,22 @@ export function childSessionDir(parentDir: string, parentCwd: string, childCwd: 
   return join(dirname(dir), sessionSlug(childCwd), childSessionsDir);
 }
 
+// Bun places the entry of a compiled executable in a virtual directory.
+const bunVirtualEntry = /^(\/\$bunfs\/root\/|[a-z]:[\\/]~BUN[\\/]root[\\/])/i;
+
+// The current Pi can relaunch itself even when its command is absent from PATH.
+export function piSelfCommand(entry = process.argv[1], executable = process.execPath) {
+  if (entry && isAbsolute(entry) && !bunVirtualEntry.test(entry)) {
+    try {
+      if (statSync(entry).isFile()) return [executable, entry];
+    } catch {
+      // An unavailable entry cannot be passed to the current runtime.
+    }
+  }
+  // A compiled Pi is its own runtime. A generic runtime without a script entry is not Pi.
+  return /^(node|bun)(\.exe)?$/i.test(basename(executable)) ? undefined : [executable];
+}
+
 export function registerHcTools(
   pi: Pick<ExtensionAPI, 'exec' | 'registerTool'>,
   address: string,
@@ -223,15 +240,22 @@ export function registerHcTools(
       timeout: 5_000,
     });
     const executable = lookup.stdout.split(/\r?\n/, 1)[0]?.trim();
-    if (lookup.code !== 0 || !executable || !isAbsolute(executable)) {
-      throw new Error('Could not find the Pi executable on PATH.');
+    const found = lookup.code === 0 && executable && isAbsolute(executable);
+    const command = found ? [executable] : piSelfCommand();
+    if (!command) {
+      throw new Error('Could not find the Pi executable on PATH or relaunch the current Pi.');
     }
-    return [
-      executable,
-      '-e',
-      extensionPath,
-      ...(await childPiArgs(profile, scope, selectedModel, selectedThinking)),
-    ];
+    // The managed Pi launcher sets PI_MANAGED_INSTALL_ROOT, which a relaunch bypasses.
+    const managedRoot = process.env.PI_MANAGED_INSTALL_ROOT;
+    return {
+      command: [
+        ...command,
+        '-e',
+        extensionPath,
+        ...(await childPiArgs(profile, scope, selectedModel, selectedThinking)),
+      ],
+      env: !found && managedRoot ? [`PI_MANAGED_INSTALL_ROOT=${managedRoot}`] : [],
+    };
   }
 
   async function tabLabels(hc: HcClient, tab: Tab) {
@@ -477,17 +501,15 @@ export function registerHcTools(
         }
         return ['--label', `${key}=${value}`];
       });
-      const command = await piCommand(agent, model, thinking, signal, ctx);
+      const { command, env: piEnv } = await piCommand(agent, model, thinking, signal, ctx);
       const childCwd = resolve(ctx.cwd, cwd ?? '.');
       const sessionDir = childSessionDir(ctx.sessionManager.getSessionDir(), ctx.cwd, childCwd);
       if (sessionDir) command.push('--session-dir', sessionDir);
       const hc = client(signal);
 
       // HC starts terminals with the server environment. Pi launchers use PATH to find Node.
-      const env =
-        process.platform !== 'win32' && process.env.PATH
-          ? ['/usr/bin/env', `PATH=${process.env.PATH}`]
-          : [];
+      const vars = [...(process.env.PATH ? [`PATH=${process.env.PATH}`] : []), ...piEnv];
+      const env = process.platform !== 'win32' && vars.length ? ['/usr/bin/env', ...vars] : [];
       const launch = async () =>
         hc.run([
           '--bg',
