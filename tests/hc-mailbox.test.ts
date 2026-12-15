@@ -31,11 +31,12 @@ const widgetColors = { dim: 90, accent: 36, warning: 33 };
 type SetWidgetArgs = Parameters<ExtensionUIContext['setWidget']>;
 type WidgetFactory = NonNullable<SetWidgetArgs[1]>;
 
-function load(root: string) {
-  const dir = join(root, coreId, 't5-123');
+function load(root: string, address = 't5', list?: ExtensionAPI['exec']) {
+  const dir = join(root, coreId, `${address}-123`);
+  const warnings: string[] = [];
   const inboxPath = dir.split(sep).join('/');
   const terminal = {
-    address: 't5',
+    address,
     parent: sender,
     created_ms: 123,
     state: 'live',
@@ -83,7 +84,8 @@ function load(root: string) {
         widget = args[1]?.(tui, theme);
       },
       notify: (message: string) => {
-        throw new Error(message);
+        if (list) warnings.push(message);
+        else throw new Error(message);
       },
     },
   };
@@ -124,6 +126,7 @@ function load(root: string) {
         data = {};
         break;
       case 'ls':
+        if (list) return list(command, args, options);
         data = {
           terminals: [
             terminal,
@@ -155,6 +158,7 @@ function load(root: string) {
     dir,
     inboxPath,
     handlers,
+    warnings,
     labels,
     submissions,
     abort,
@@ -645,7 +649,11 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
     for (const name of other) await mkdir(join(dir, '..', name));
     await emit('session_start', { reason: 'new' });
     expect((await readdir(dir)).sort()).toEqual([expect.stringContaining(pending.id), 'fresh.tmp']);
-    expect((await readdir(join(dir, '..'))).sort()).toEqual(['t2-124', 't5-123', 'unrelated']);
+    const siblings = () => readdir(join(dir, '..'));
+    await until(async () => !(await siblings()).includes('t3-125'));
+    expect(await siblings()).toEqual(
+      expect.arrayContaining(['t2-124', 't4-126', 't5-123', 'unrelated']),
+    );
     expect(await boundary()).toEqual({
       entries: [draft(pending.id, 't6', 'Still pending')],
       continue: true,
@@ -665,6 +673,170 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
     await expect(stat(dir)).rejects.toHaveProperty('code', 'ENOENT');
   });
 });
+
+function listing(terminals: unknown[]) {
+  return {
+    stdout: JSON.stringify({ terminals }),
+    stderr: '',
+    code: 0,
+    killed: false,
+    truncated: false,
+  };
+}
+
+async function withCleaners(
+  list: ExtensionAPI['exec'],
+  run: (boxes: ReturnType<typeof load>[], core: string) => Promise<void>,
+) {
+  const tmp = await mkdtemp(join(tmpdir(), 'hc-cleanup-'));
+  const root = join(tmp, '.pi', 'herdr-inbox');
+  const core = join(root, coreId);
+  const boxes = ['t5', 't6'].map((address) => load(root, address, list));
+  try {
+    await mkdir(join(core, 't3-125'), { recursive: true });
+    await run(boxes, core);
+  } finally {
+    for (const box of boxes) await box.emit('session_shutdown', { reason: 'quit' });
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
+const cleanupTerminals = [
+  { address: 't5', state: 'live' },
+  { address: 't6', state: 'live' },
+  { address: 't3', state: 'finished' },
+];
+
+test.each(['new', 'reload', 'quit'])(
+  'a hung listing blocks neither delivery nor %s',
+  async (reason) => {
+    const gate = Promise.withResolvers<void>();
+    let signal: AbortSignal | undefined;
+    let calls = 0;
+    try {
+      await withCleaners(
+        async (_, args, options) => {
+          calls++;
+          signal = options?.signal;
+          expect(args).toEqual(['ls', '--json', '--all']);
+          expect(options?.timeout).toBe(5000);
+          await gate.promise;
+          return listing(cleanupTerminals);
+        },
+        async (boxes, core) => {
+          const box = boxes[0]!;
+          await box.emit('session_start');
+          expect(box.labels).toContain(`${inboxPathLabelKey}=${box.inboxPath}`);
+          await until(() => !!signal);
+          const { id } = await box.queue('Report');
+          const entry = draft(id, 't6', 'Report');
+          expect(await box.boundary()).toEqual({ entries: [entry], continue: true });
+          box.commit(entry);
+          if (reason !== 'quit') await box.queue('Pending');
+          await box.emit('session_shutdown', { reason });
+          expect(signal?.aborted).toBe(true);
+          if (reason !== 'quit') {
+            await box.emit('session_start', { reason });
+            const result = await box.boundary();
+            expect(result?.entries).toHaveLength(1);
+            expect(result?.entries[0]).toMatchObject({
+              content: expect.stringContaining('Pending'),
+            });
+            expect(await box.boundary()).toBeUndefined();
+          }
+          gate.resolve();
+          await Bun.sleep(10);
+          expect(calls).toBe(1);
+          expect(await readdir(core)).toContain('t3-125');
+          expect(box.warnings).toEqual([]);
+        },
+      );
+    } finally {
+      gate.resolve();
+    }
+  },
+);
+
+test('concurrent mailboxes share a cleanup pass and recover from expired markers', async () => {
+  let calls = 0;
+  await withCleaners(
+    async () => {
+      calls++;
+      return listing([
+        ...cleanupTerminals,
+        { address: 't7', state: 'unknown' },
+        { address: 't8', state: 'finished' },
+        { address: 't8', state: 'live' },
+      ]);
+    },
+    async (boxes, core) => {
+      await writeFile(join(core, '.prune-1'), '');
+      for (const dir of ['t7-1', 't8-1', 't3-2']) await mkdir(join(core, dir));
+      const pending = join(core, 't3-2', 'pending.json');
+      await writeFile(pending, 'queued');
+      await Promise.all(boxes.map((box) => box.emit('session_start')));
+      await until(async () => !(await readdir(core)).includes('t3-125'));
+      expect(await readdir(core)).not.toContain('.prune-1');
+      expect(await readdir(core)).toEqual(
+        expect.arrayContaining(['t7-1', 't8-1', 't5-123', 't6-123']),
+      );
+      expect(await Bun.file(pending).text()).toBe('queued');
+      expect(calls).toBe(1);
+    },
+  );
+});
+
+test('a recent claim survives a time window boundary and expires after ten minutes', async () => {
+  let calls = 0;
+  await withCleaners(
+    async () => {
+      calls++;
+      return listing(cleanupTerminals);
+    },
+    async (boxes, core) => {
+      const interval = 10 * 60_000;
+      const now = Date.now();
+      const marker = join(core, `.prune-${Math.floor(now / interval) - 1}`);
+      await writeFile(marker, '');
+      const clock = spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        const box = boxes[0]!;
+        await box.emit('session_start');
+        await Bun.sleep(20);
+        expect(calls).toBe(0);
+        await box.emit('session_shutdown', { reason: 'reload' });
+        const old = new Date(now - interval - 1000);
+        await utimes(marker, old, old);
+        await box.emit('session_start', { reason: 'reload' });
+        await until(async () => !(await readdir(core)).includes('t3-125'));
+        expect(calls).toBe(1);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+});
+
+test.each(['timeout', 'failure'])(
+  'listing %s preserves historical inboxes and delivery',
+  async (failure) => {
+    await withCleaners(
+      async () => ({ ...listing(cleanupTerminals), code: 1, killed: failure === 'timeout' }),
+      async (boxes, core) => {
+        const box = boxes[0]!;
+        await box.emit('session_start');
+        await until(() => box.warnings.length === 1);
+        expect(box.warnings[0]).toContain(failure === 'timeout' ? 'timed out' : 'failed');
+        expect(await readdir(core)).toContain('t3-125');
+        const { id } = await box.queue('Report');
+        expect(await box.boundary()).toEqual({
+          entries: [draft(id, 't6', 'Report')],
+          continue: true,
+        });
+      },
+    );
+  },
+);
 
 test('settlement keeps an idle handoff made after the previous run ended', async () => {
   await withMailbox(async ({ dir, emit, queue, setIdle, submissions, commit }) => {

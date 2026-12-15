@@ -8,7 +8,7 @@ import { truncateToWidth } from '@earendil-works/pi-tui';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { HcClient, HcTimeoutError, type Terminal } from './hc-client.ts';
@@ -36,6 +36,7 @@ const scanInterval = 2_000;
 const statusTimeout = 5_000;
 const machineRefreshInterval = 60_000;
 const maxStatusDelay = 30_000;
+const pruneInterval = 10 * 60_000;
 const staleTempAge = 10 * 60_000;
 // Written by the parent's hc_stop before it presses the stop key. It is not mail.
 const interruptMarker = 'parent-interrupt.json';
@@ -252,24 +253,54 @@ export async function takePendingMail(
   return returned;
 }
 
-async function pruneClosedInboxes(hc: HcClient, root: string, ownInbox: string, address: string) {
-  const entries = (await readdir(root, { withFileTypes: true })).filter(
-    (entry) => entry.isDirectory() && join(root, entry.name) !== ownInbox,
-  );
-  if (!entries.length) return;
-  const { terminals } = await hc.command<{ terminals: { address: string; state: string }[] }>(
-    'ls',
-    [],
-  );
-  const live = new Set(
-    terminals.filter(({ state }) => state === 'live').map(({ address }) => address),
-  );
-  if (!live.has(address)) return;
-  // A live terminal can keep its address even if its Pi process exits. Keep its inbox for a restart.
-  for (const { name } of entries) {
-    const terminal = /^([a-zA-Z0-9_-]+)-\d+$/.exec(name)?.[1];
-    if (terminal && !live.has(terminal))
-      await rm(join(root, name), { recursive: true, force: true });
+async function pruneClosedInboxes(
+  hc: HcClient,
+  root: string,
+  address: string,
+  signal: AbortSignal,
+) {
+  const entries = await readdir(root, { withFileTypes: true });
+  const candidates = entries.flatMap((entry) => {
+    const { name } = entry;
+    const owner = /^([a-zA-Z0-9_-]+)-\d+$/.exec(name)?.[1];
+    return entry.isDirectory() && owner && owner !== address ? [{ name, owner }] : [];
+  });
+  if (!candidates.length || signal.aborted) return;
+
+  // An exclusive marker bounds attempts across processes, even after a crash. Each time
+  // window has its own name so a late cleaner cannot release a successor's claim.
+  const now = Date.now();
+  const currentSlot = Math.floor(now / pruneInterval);
+  for (const entry of entries) {
+    const match = /^\.prune-(\d+)$/.exec(entry.name);
+    if (!entry.isFile() || !match) continue;
+    const slot = Number(match[1]);
+    if (slot === currentSlot || signal.aborted) return;
+    const path = join(root, entry.name);
+    if (slot === currentSlot - 1 && (await stat(path)).mtimeMs > now - pruneInterval) return;
+    if (slot < currentSlot - 1) await rm(path, { force: true });
+  }
+  try {
+    if (signal.aborted) return;
+    await writeFile(join(root, `.prune-${currentSlot}`), '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+    throw error;
+  }
+
+  const { terminals } = await hc.command<{ terminals: Terminal[] }>('ls', ['--all'], statusTimeout);
+  if (!terminals.some((t) => t.address === address && t.state === 'live')) return;
+  const finished = new Set(terminals.filter((t) => t.state === 'finished').map((t) => t.address));
+  for (const t of terminals) {
+    if (t.state !== 'finished') finished.delete(t.address);
+  }
+  for (const { name, owner } of candidates) {
+    if (signal.aborted) return;
+    if (!finished.has(owner)) continue;
+    // Never recursively delete queued mail, including a delivery racing the listing.
+    await rmdir(join(root, name)).catch((error: NodeJS.ErrnoException) => {
+      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code ?? '')) throw error;
+    });
   }
 }
 
@@ -614,15 +645,15 @@ export function registerHcMailbox(
       });
     };
 
+    const reportCleanupError = (error: unknown) => {
+      if (closed) return;
+      ctx.ui.notify(
+        `Could not clean up HC inboxes: ${error instanceof Error ? error.message : String(error)}`,
+        'warning',
+      );
+    };
     await scan('ack');
-    await Promise.all([pruneClosedInboxes(hc, root, dir, address), pruneTemporaryFiles(dir)]).catch(
-      (error: unknown) => {
-        ctx.ui.notify(
-          `Could not clean up HC inboxes: ${error instanceof Error ? error.message : String(error)}`,
-          'warning',
-        );
-      },
-    );
+    await pruneTemporaryFiles(dir).catch(reportCleanupError);
     // Pi reloads extensions for a replacement session, so this instance cannot know whether the
     // previous one left the paused label set. Clear it along with publishing the mailbox.
     await pausedLabel;
@@ -646,6 +677,7 @@ export function registerHcMailbox(
       // The periodic scan also works on file systems without a watcher.
     }
     const timer = setInterval(wake, scanInterval).unref();
+    const cleanup = new AbortController();
     mailbox = {
       scan,
       async takeParentInterrupt() {
@@ -670,6 +702,7 @@ export function registerHcMailbox(
       wake,
       async close(quit) {
         closed = true;
+        cleanup.abort();
         clearInterval(timer);
         watcher?.close();
         updateWidget(0);
@@ -693,6 +726,8 @@ export function registerHcMailbox(
       },
     };
     wake();
+    const cleaner = new HcClient(pi.exec.bind(pi), cleanup.signal);
+    void pruneClosedInboxes(cleaner, root, address, cleanup.signal).catch(reportCleanupError);
   });
 
   pi.on('ui_prompt_start', () => {
