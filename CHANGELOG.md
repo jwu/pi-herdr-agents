@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.3
+
+- Pi publishes its mailbox before checking for closed terminals, so a slow `hc ls` no longer delays startup or message delivery.
+- Pi instances on the same Core share a ten-minute cleanup interval. Cleanup removes only empty inboxes of terminals explicitly listed as finished and preserves queued messages.
+
 ## 0.13.2
 
 - `hc_subagent` starts a child when `pi` is not on PATH, for example when the parent Pi was started by its absolute path. It relaunches the current Pi: the running runtime with Pi's CLI script, or a compiled Pi executable itself. A relaunched child receives the parent's `PI_MANAGED_INSTALL_ROOT`, which the managed Pi launcher would otherwise set.
