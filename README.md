@@ -2,6 +2,8 @@
 
 Launch interactive Pi subagents in Herdr Core, delegate tasks, exchange messages, and manage child terminals.
 
+[Follow a code review in Herdr](https://jwu.github.io/en/pi-herdr/) to see how two Pi sessions exchange feedback and report back to their parent. [中文教程](https://jwu.github.io/wiki/pi-herdr/)
+
 ## Installation
 
 You need Herdr Core (`hc`) 0.1.21 or later and Pi 1.6 or later. Make sure `hc` and `pi` are on Pi's `PATH`, and configure a model in Pi before starting the parent agent.
