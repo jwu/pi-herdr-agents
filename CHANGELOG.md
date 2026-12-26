@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 - `hc_subagent` accepts an inline profile with a required `prompt`. The child keeps the profile across `hc_renew` without exposing the prompt in launch arguments.
 - HC children now pass inherited agent and depth limits to the isolated `subagent` tool. An agent allowlist permits only named definitions.
