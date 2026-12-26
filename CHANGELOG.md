@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `hc_subagent` accepts an inline profile with a required `prompt`. The child keeps the profile across `hc_renew` without exposing the prompt in launch arguments.
+- HC children now pass inherited agent and depth limits to the isolated `subagent` tool. An agent allowlist permits only named definitions.
+
 ## 0.13.3
 
 - Pi publishes its mailbox before checking for closed terminals, so a slow `hc ls` no longer delays startup or message delivery.

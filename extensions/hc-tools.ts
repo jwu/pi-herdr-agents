@@ -5,14 +5,17 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Type } from 'typebox';
 import {
+  inlineAgentSchema,
   loadAgentDefinitions,
+  resolveInlineAgent,
+  type InlineAgentProfile,
   selectAgentModel,
   selectAgentThinking,
   type AgentProfile,
 } from '@johnnywu/pi-agent-profiles';
 
 const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
-import { childPiArgs, type AgentScope } from './agent-profiles.ts';
+import { childPiArgs, removeSnapshot, type AgentScope } from './agent-profiles.ts';
 import {
   inboxPausedLabelKey,
   markParentInterrupt,
@@ -208,15 +211,17 @@ export function registerHcTools(
 
   // Build the child Pi command for an agent selection. Other coding agents would plug in here.
   async function piCommand(
-    agent: string | undefined,
+    name: string,
+    agent: string | InlineAgentProfile | undefined,
     model: string | undefined,
     thinking: string | undefined,
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
   ) {
-    const scope = checkScope(agent);
+    // Only a named definition can satisfy an inherited allowlist.
+    const scope = checkScope(typeof agent === 'string' ? agent : undefined);
     let profile: AgentProfile | undefined;
-    if (agent !== undefined) {
+    if (typeof agent === 'string') {
       const { agents, warnings } = await loadAgentDefinitions({ cwd: ctx.cwd });
       profile = agents.find((candidate) => candidate.name === agent);
       if (!profile) {
@@ -232,6 +237,8 @@ export function registerHcTools(
           ].join('\n'),
         );
       }
+    } else if (agent !== undefined) {
+      profile = resolveInlineAgent(agent, name);
     }
     const selectedModel = selectAgentModel(profile, model, () => ctx.modelRegistry.getAvailable());
     const selectedThinking = selectAgentThinking(profile, thinking);
@@ -247,13 +254,10 @@ export function registerHcTools(
     }
     // The managed Pi launcher sets PI_MANAGED_INSTALL_ROOT, which a relaunch bypasses.
     const managedRoot = process.env.PI_MANAGED_INSTALL_ROOT;
+    const { args, snapshot } = await childPiArgs(profile, scope, selectedModel, selectedThinking);
     return {
-      command: [
-        ...command,
-        '-e',
-        extensionPath,
-        ...(await childPiArgs(profile, scope, selectedModel, selectedThinking)),
-      ],
+      command: [...command, '-e', extensionPath, ...args],
+      snapshot,
       env: !found && managedRoot ? [`PI_MANAGED_INSTALL_ROOT=${managedRoot}`] : [],
     };
   }
@@ -430,11 +434,13 @@ export function registerHcTools(
           'Terminal name, unique among live terminals: 1–32 of a-z, 0-9, - and _. Use a short role name such as review-auth.',
       }),
       agent: Type.Optional(
-        Type.String({
-          minLength: 1,
-          description:
-            'Agent definition from .pi/agents or ~/.pi/agent/agents. Omit it for a default Pi child.',
-        }),
+        Type.Union(
+          [Type.String({ minLength: 1 }), Type.Unsafe<InlineAgentProfile>(inlineAgentSchema)],
+          {
+            description:
+              'Agent name from .pi/agents or ~/.pi/agent/agents, or an inline profile with a prompt. Omit for a default Pi child. An allowedAgents restriction requires a named definition.',
+          },
+        ),
       ),
       task: taskParam,
       model: Type.Optional(
@@ -501,7 +507,11 @@ export function registerHcTools(
         }
         return ['--label', `${key}=${value}`];
       });
-      const { command, env: piEnv } = await piCommand(agent, model, thinking, signal, ctx);
+      const {
+        command,
+        env: piEnv,
+        snapshot,
+      } = await piCommand(name, agent, model, thinking, signal, ctx);
       const childCwd = resolve(ctx.cwd, cwd ?? '.');
       const sessionDir = childSessionDir(ctx.sessionManager.getSessionDir(), ctx.cwd, childCwd);
       if (sessionDir) command.push('--session-dir', sessionDir);
@@ -536,7 +546,10 @@ export function registerHcTools(
           () => {},
         );
       }
-      const terminal = await pending;
+      const terminal = await pending.catch(async (error) => {
+        await removeSnapshot(snapshot);
+        throw error;
+      });
       const started = await startTask(hc, terminal.address, message, signal);
       return result({ ...started, terminal: started.terminal ?? terminal, next: delegationNext });
     },

@@ -45,7 +45,7 @@ test('allowedAgents from pi --agent restrict hc_subagent', async () => {
   process.env.HC_TERMINAL_ID = 't2';
   delete process.env.PI_SUBAGENT_DEPTH;
   const { tools, listeners } = load();
-  const invoke = (agent: string) =>
+  const invoke = (agent: unknown) =>
     tools
       .get('hc_subagent')!
       .execute('test', { name: 'a', agent, task: 'Work' }, undefined, undefined, {
@@ -54,6 +54,9 @@ test('allowedAgents from pi --agent restrict hc_subagent', async () => {
 
   listeners.get('pi-subagents:configure')!({ allowedAgents: ['scout'] });
   await expect(invoke('worker')).rejects.toThrow('Choose an allowed HC agent: scout.');
+  await expect(invoke({ name: 'scout', prompt: 'Use a different profile.' })).rejects.toThrow(
+    'Choose an allowed HC agent: scout.',
+  );
   listeners.get('pi-subagents:configure')!({ allowedAgents: undefined });
   await expect(invoke('hc-test-missing')).rejects.toThrow('Unknown HC agent: hc-test-missing');
 });
@@ -81,6 +84,50 @@ test('maxDepth from pi --agent limits hc_subagent', async () => {
   listeners.get('pi-subagents:configure')!({ maxDepth: 1 });
   await expect(invoke()).rejects.toThrow('Unknown HC agent: hc-test-missing');
 });
+
+test.each([
+  { depth: 3, maxDepth: 4, allowedAgents: ['scout', 'worker'], limit: '1' },
+  { depth: 2, maxDepth: 1, allowedAgents: [], limit: '-1' },
+])(
+  'HC children pass remaining limits to isolated subagents at depth $depth',
+  async ({ limit, ...launch }) => {
+    process.env.HC_TERMINAL_ID = 't2';
+    delete process.env.PI_SUBAGENT_DEPTH;
+    let start: (() => Promise<void>) | undefined;
+    let configure: (scope: unknown) => void;
+    const emissions: unknown[] = [];
+    extension({
+      exec: async () => {
+        throw new Error('Unexpected CLI call');
+      },
+      events: {
+        on: (name: string, fn: typeof configure) => {
+          if (name === 'pi-subagents:configure') configure = fn;
+        },
+        emit: (name: string, scope: unknown) =>
+          emissions.push([
+            name,
+            scope,
+            process.env.PI_SUBAGENT_ALLOWED,
+            process.env.PI_SUBAGENT_MAX_DEPTH,
+          ]),
+      },
+      getFlag: () => JSON.stringify(launch),
+      on: (name: string, handler: () => Promise<void>) => {
+        if (name === 'session_start') start ??= handler;
+      },
+      registerTool() {},
+      registerFlag() {},
+      registerMessageRenderer() {},
+    } as unknown as ExtensionAPI);
+    const configured = { allowedAgents: ['scout'], maxDepth: 1 };
+    configure!(configured);
+    await start!();
+    expect(emissions).toEqual([
+      ['pi-subagents:configure', configured, launch.allowedAgents.join(','), limit],
+    ]);
+  },
+);
 
 test('every Pi, a root included, publishes its peer label and session on session start', async () => {
   process.env.HC_TERMINAL_ID = 't2';

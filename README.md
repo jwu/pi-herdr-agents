@@ -55,7 +55,7 @@ After task delivery, continue with independent work or end your turn. The child�
 | --- | --- |
 | `name` | Required. Unique live terminal name: 1–32 of `a-z`, `0-9`, `-`, `_`. |
 | `task` | Required. The first task. The child is told to stay within it and report with `hc_send`. |
-| `agent` | Optional agent definition name. See [Agent definitions](#agent-definitions). |
+| `agent` | Optional agent definition name or inline profile object. See [Agent definitions](#agent-definitions). |
 | `model` | Optional model ID or `provider/model` ID. It must be allowed by the agent’s `models`. Defaults to the first entry there. |
 | `cwd` | Optional working directory, relative to the parent’s workspace or absolute. Defaults to the parent’s workspace. |
 | `tab` | Optional placement in the Herdr window. See below. Defaults to `hidden`. |
@@ -170,11 +170,30 @@ Review the requested changes. Report actionable findings with file and line refe
 
 Invoke it with `hc_subagent({ "name": "review-auth", "agent": "reviewer", "task": "Review the authentication changes." })`. The `name` identifies the terminal. The `agent` selects the Markdown definition. Omit `agent` to launch a child with its usual Pi configuration, where the parent's delegation rules permit it. Such a child cannot delegate.
 
+For a one-off role, pass an object as `agent`. Keep the role instructions in `prompt` and the assignment in `task`.
+
+```json
+{
+  "name": "review-auth",
+  "agent": {
+    "prompt": "Review for access control regressions and cite file and line numbers.",
+    "systemPromptMode": "replace",
+    "tools": ["read", "grep", "find", "ls"],
+    "thinking": "high"
+  },
+  "task": "Check the authentication changes."
+}
+```
+
+Only `prompt` is required. The profile name defaults to the terminal name. Use `systemPromptMode` for `append` (default), `replace`, or `replace-all`. The fields below also apply to inline profiles. Supply `models`, `thinkingLevels`, `tools`, `skills`, and `allowedAgents` as arrays of strings. An inherited `allowedAgents` restriction requires a named definition, even when an inline profile has an allowed name. The same limits apply to the isolated `subagent` tool in HC children.
+
+HC stores the inline profile in a private temporary file and passes its path and digest to Pi. The child checks the digest at each session start, including `hc_renew`, and removes the file on normal exit. A forced exit may leave the file behind. The original tool call can still appear in the parent’s session history.
+
 Delegation is opt-in. A child gets `hc_subagent`, `hc_renew`, `hc_read`, `hc_stop`, and `hc_rm` only when its profile's `tools` selects them. A child with no profile, or with a profile that has no `tools`, keeps `hc_send`, `hc_agents`, and `hc_ls`.
 
 | Field | Behavior |
 | --- | --- |
-| `name`, `description` | Required profile name and optional summary. |
+| `name`, `description` | Required Markdown profile name and optional summary. |
 | `models` | Optional comma-separated model IDs and `*` patterns. Pass `model` to `hc_subagent` to select an allowed model. With no selection, the first entry is used. A wildcard default uses the first available Pi model that matches. An omitted or empty list allows any selection. |
 | `thinking`, `thinkingLevels` | Optional default Pi thinking level and comma-separated list of levels a caller may select. Pass `thinking` to `hc_subagent` to replace the default; it must be in `thinkingLevels` when that is listed. The default is `thinking`, else the first `thinkingLevels` entry, else `off`. |
 | `systemPrompt` | `append` (default) adds the body to the normal prompt. `replace` substitutes the default prompt and keeps project context. `replace-all` also disables project context. Both replacement modes include a tool list and guidelines from the active tools. |

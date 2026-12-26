@@ -4,11 +4,14 @@ import {
   herdrDelegationTools,
   narrowAllowedAgents,
   parseAgentProfile,
+  resolveInlineAgent,
   type AgentProfile,
   type ThinkingLevel,
 } from '@johnnywu/pi-agent-profiles';
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 
 export const agentFlag = 'hc-agent-profile';
 
@@ -22,16 +25,39 @@ export interface AgentScope {
 export interface AgentLaunch extends AgentScope {
   filePath?: string;
   digest?: string;
+  inline?: boolean;
 }
 
-export async function readLaunchedAgent(filePath: string, digest: string | undefined) {
+export async function readLaunchedAgent({ filePath, digest, inline }: AgentLaunch) {
+  if (!filePath) {
+    if (inline) throw new Error('Missing inline agent snapshot.');
+    return undefined;
+  }
   const source = await readFile(filePath, 'utf8');
   if (profileDigest(source) !== digest) {
     throw new Error(
       'The agent definition changed after launch. Start a new child with the updated definition.',
     );
   }
-  return parseAgentProfile(source, filePath);
+  return inline ? resolveInlineAgent(JSON.parse(source)) : parseAgentProfile(source, filePath);
+}
+
+export async function removeSnapshot(filePath?: string) {
+  if (filePath && /^pi-hc-agent-[a-f0-9-]{36}\.json$/.test(basename(filePath))) {
+    await rm(filePath, { force: true });
+  }
+}
+
+async function launchProfile(agent: AgentProfile) {
+  if (agent.source !== 'inline') {
+    return { filePath: agent.filePath, digest: await launchDigest(agent) };
+  }
+  // Keep the resolved name and defaults across /new and /reload.
+  const { source: _source, filePath: _path, ...profile } = agent;
+  const source = JSON.stringify(profile);
+  const filePath = join(tmpdir(), `pi-hc-agent-${randomUUID()}.json`);
+  await writeFile(filePath, source, { flag: 'wx', mode: 0o600 });
+  return { filePath, digest: profileDigest(source), inline: true };
 }
 
 function profileDigest(source: string) {
@@ -51,6 +77,16 @@ async function launchDigest(agent: AgentProfile) {
   return profileDigest(source);
 }
 
+// An HC child is depth zero for the isolated subagent tool.
+export function isolatedAgentEnv(launch: AgentScope) {
+  const env: Record<string, string> = {};
+  if (launch.allowedAgents) env.PI_SUBAGENT_ALLOWED = launch.allowedAgents.join(',');
+  if (launch.maxDepth !== undefined) {
+    env.PI_SUBAGENT_MAX_DEPTH = String(launch.maxDepth - launch.depth);
+  }
+  return env;
+}
+
 export async function childPiArgs(
   agent: AgentProfile | undefined,
   scope?: AgentScope,
@@ -61,9 +97,7 @@ export async function childPiArgs(
   const allowed = agent?.allowedAgents?.length ? agent.allowedAgents : undefined;
   const depth = (scope?.depth ?? 0) + 1;
   const launch: AgentLaunch = {
-    filePath: agent?.filePath,
-    // Hash the same file contents used for argument selection.
-    digest: agent ? await launchDigest(agent) : undefined,
+    ...(agent && (await launchProfile(agent))),
     depth,
     maxDepth: delegationDepthLimit(depth, agent?.maxDepth, scope?.maxDepth),
     allowedAgents: narrowAllowedAgents(allowed, scope?.allowedAgents),
@@ -85,5 +119,5 @@ export async function childPiArgs(
   const level = thinking ?? agent?.thinking;
   if (level) args.push('--thinking', level);
   if (tools.length) args.push('--tools', tools.join(','));
-  return args;
+  return { args, snapshot: launch.inline ? launch.filePath : undefined };
 }

@@ -5,11 +5,12 @@ import type {
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { parseAgentProfile } from '@johnnywu/pi-agent-profiles';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { childPiArgs } from '../extensions/agent-profiles.ts';
+import { childPiArgs, readLaunchedAgent, type AgentLaunch } from '../extensions/agent-profiles.ts';
+import { registerAgentProfile } from '../extensions/agent-prompt.ts';
 import {
   hcMessageType,
   inboxLabelKey,
@@ -300,6 +301,112 @@ test('hc_subagent passes the child session directory to the child', async () => 
   ]);
 });
 
+test('hc_subagent keeps an inline profile private and reloads it on renewal', async () => {
+  const agent = {
+    prompt: 'Review for ordering bugs.',
+    systemPromptMode: 'replace-all',
+    models: ['test/custom'],
+    thinkingLevels: ['medium'],
+    tools: ['read', 'subagent'],
+    skills: ['review'],
+    allowedAgents: ['scout'],
+    maxDepth: 2,
+  };
+  const params = { name: 'review', agent, task: 'Check this diff.' };
+  let flag = '';
+  const invoke = register(async (command, args) => {
+    expect(args.join(' ')).not.toContain(agent.prompt);
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    if (args[0] === 'run') {
+      const index = args.indexOf('--hc-agent-profile');
+      flag = args[index + 1]!;
+      expect(args.slice(index + 2)).toEqual([
+        '--no-context-files',
+        '--model',
+        'test/custom',
+        '--thinking',
+        'medium',
+        '--tools',
+        'read,subagent,hc_subagent,hc_renew,hc_read,hc_stop,hc_rm,hc_send,hc_agents',
+      ]);
+      return stdout(child);
+    }
+    if (args[0] === 'wait') return stdout({});
+    if (args[0] === 'get') return stdout({ ...child, status: { app: 'pi', state: 'idle' } });
+    if (args[0] === 'send') return stdout({ started: true });
+    throw new Error(`Unexpected ${args[0]}`);
+  });
+  await expect(invoke('hc_subagent', { ...params, model: 'other' })).rejects.toThrow('not allowed');
+  await expect(invoke('hc_subagent', { ...params, thinking: 'high' })).rejects.toThrow(
+    'not allowed',
+  );
+  await expect(invoke('hc_subagent', { ...params, agent: { prompt: ' ' } })).rejects.toThrow(
+    'prompt',
+  );
+  const output = await invoke('hc_subagent', params);
+  expect(JSON.stringify(output)).not.toContain(agent.prompt);
+  const launch: AgentLaunch = JSON.parse(flag);
+  expect(launch).toMatchObject({ inline: true, allowedAgents: ['scout'], depth: 1, maxDepth: 2 });
+  const file = launch.filePath!;
+  try {
+    if (process.platform !== 'win32') expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect(await readLaunchedAgent(launch)).toMatchObject({
+      ...agent,
+      name: 'review',
+      source: 'inline',
+    });
+    const handlers = new Map<string, (event: unknown, ctx?: unknown) => Promise<void>>();
+    registerAgentProfile(
+      {
+        registerFlag() {},
+        getFlag: () => flag,
+        on: (name: string, handler: () => Promise<void>) => handlers.set(name, handler),
+      } as unknown as ExtensionAPI,
+      () => {},
+    );
+    for (const reason of ['startup', 'new']) {
+      await handlers.get('session_start')!({ reason });
+      const options = {
+        skills: [{ name: 'review' }, { name: 'other' }],
+        contextFiles: ['project'],
+        selectedTools: [],
+        hiddenTools: [],
+        promptGuidelines: [],
+        customPrompt: '',
+      };
+      await handlers.get('before_agent_start')!({ systemPromptOptions: options });
+      expect(options.customPrompt).toContain(agent.prompt);
+      expect(options.contextFiles).toEqual([]);
+      expect(options.skills).toEqual([{ name: 'review' }]);
+      await handlers.get('session_shutdown')!({ reason: 'new' });
+    }
+    await writeFile(file, '{}');
+    await expect(readLaunchedAgent(launch)).rejects.toThrow('changed after launch');
+    await handlers.get('session_shutdown')!({ reason: 'quit' });
+    await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(file, { force: true });
+  }
+});
+
+test('hc_subagent removes the inline snapshot if the terminal cannot launch', async () => {
+  let file = '';
+  const invoke = register(async (command, args) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    file = JSON.parse(args[args.indexOf('--hc-agent-profile') + 1]!).filePath;
+    throw new Error('Launch failed');
+  });
+  await expect(
+    invoke('hc_subagent', {
+      name: 'review',
+      task: 'Check',
+      agent: { prompt: 'Review.' },
+    }),
+  ).rejects.toThrow('Launch failed');
+  expect(file).toBeTruthy();
+  await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 test('hc_subagent resolves an agent in the parent workspace and enables the HC reporting tools', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'hc-profile-'));
   try {
@@ -387,7 +494,7 @@ test.each(['+', '-'])(
       const profile = join(cwd, 'profile.md');
       const source = `---\nname: hc-test-reviewer\ntools: ${prefix}subagent\n---\n`;
       await writeFile(profile, source);
-      const args = await childPiArgs(parseAgentProfile(source, profile));
+      const { args } = await childPiArgs(parseAgentProfile(source, profile));
       expect(args.includes('--exclude-tools')).toBe(prefix === '-');
       expect(args.slice(-2)).toEqual([
         '--tools',
@@ -420,7 +527,7 @@ test.each([
       const profile = join(cwd, 'profile.md');
       const source = ['---', 'name: hc-test-reviewer', ...fields, '---', ''].join('\n');
       await writeFile(profile, source);
-      const args = await childPiArgs(parseAgentProfile(source, profile), scope);
+      const { args } = await childPiArgs(parseAgentProfile(source, profile), scope);
       const flag = args.indexOf('--exclude-tools');
       expect(flag < 0 ? undefined : args[flag + 1]).toBe(excluded);
     } finally {
@@ -449,7 +556,7 @@ test('hc_subagent counts maxDepth from each agent and passes the tightest limit 
       profile: Awaited<ReturnType<typeof load>>,
       scope?: Parameters<typeof childPiArgs>[1],
     ) => {
-      const args = await childPiArgs(profile, scope);
+      const { args } = await childPiArgs(profile, scope);
       const { depth, maxDepth } = JSON.parse(args[1]!);
       return { depth, maxDepth, delegates: !args.includes('--exclude-tools') };
     };

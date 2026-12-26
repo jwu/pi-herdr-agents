@@ -2,9 +2,14 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { applyAgentProfile, type AgentProfile } from '@johnnywu/pi-agent-profiles';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { agentFlag, readLaunchedAgent, type AgentLaunch } from './agent-profiles.ts';
+import {
+  agentFlag,
+  readLaunchedAgent,
+  removeSnapshot,
+  type AgentLaunch,
+} from './agent-profiles.ts';
 
-export function registerAgentProfile(pi: ExtensionAPI) {
+export function registerAgentProfile(pi: ExtensionAPI, onLaunch: (launch: AgentLaunch) => void) {
   pi.registerFlag(agentFlag, {
     type: 'string',
     description: 'Agent profile selected by hc_subagent',
@@ -19,12 +24,17 @@ export function registerAgentProfile(pi: ExtensionAPI) {
     if (typeof flag !== 'string') return;
     try {
       launch = JSON.parse(flag) as AgentLaunch;
-      agent = launch.filePath ? await readLaunchedAgent(launch.filePath, launch.digest) : undefined;
+      agent = await readLaunchedAgent(launch);
       startupError = undefined;
+      onLaunch(launch);
     } catch (error) {
       startupError = `Could not load HC agent profile: ${String(error)}`;
       ctx.ui.notify(startupError, 'error');
     }
+  });
+
+  pi.on('session_shutdown', async ({ reason }) => {
+    if (reason === 'quit' && launch?.inline) await removeSnapshot(launch.filePath);
   });
 
   pi.on('before_agent_start', async (event, ctx) => {
