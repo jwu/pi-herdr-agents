@@ -155,6 +155,8 @@ function load(root: string, address = 't5', list?: ExtensionAPI['exec']) {
   const hc = new HcClient(exec);
   const emit = (name: string, event: unknown = {}) => handlers.get(name)?.(event, context);
   return {
+    ui: context.ui,
+    sessionManager,
     dir,
     inboxPath,
     handlers,
@@ -626,6 +628,101 @@ test('an aborted signal leaves mail pending at agent_before_settle', async () =>
     abort.abort();
     expect(await boundary('agent_before_settle')).toBeUndefined();
     expect(await readdir(dir)).toHaveLength(1);
+  });
+});
+
+test('backlogged scans reuse only the current session leaf and still acknowledge commits', async () => {
+  await withMailbox(async ({ sessionManager, emit, receive, dir, commit, boundary }) => {
+    const start = sessionManager.appendCustomEntry('start');
+    const branch = spyOn(sessionManager, 'getBranch');
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(0);
+    const id = await receive(sender);
+    for (let i = 0; i < 10; i++) await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(1);
+    expect((await boundary())?.entries).toEqual([draft(id, sender, 'Remote report')]);
+    expect(await boundary()).toBeUndefined();
+    expect(branch).toHaveBeenCalledTimes(1);
+
+    commit(draft(id, sender, 'Remote report'));
+    const committed = sessionManager.getLeafId()!;
+    sessionManager.branch(start);
+    sessionManager.appendCompaction('summary', start, 100);
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(2);
+    expect(await readdir(dir)).toHaveLength(1);
+    sessionManager.branch(start);
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(3);
+    sessionManager.branch(committed);
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(4);
+    expect(await readdir(dir)).toEqual([]);
+    const next = await receive(sender);
+    expect((await boundary())?.entries).toEqual([draft(next, sender, 'Remote report')]);
+    expect(branch).toHaveBeenCalledTimes(4);
+  });
+});
+
+test('missing or throwing leaf lookups fall back to scanning and invalidate prior results', async () => {
+  await withMailbox(async ({ sessionManager, emit, receive }) => {
+    const branch = spyOn(sessionManager, 'getBranch');
+    await receive(sender);
+    await emit('turn_start');
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(2);
+    sessionManager.appendCustomEntry('start');
+    await emit('turn_start');
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(3);
+    spyOn(sessionManager, 'getLeafEntry')
+      .mockReturnValueOnce(undefined)
+      .mockImplementationOnce(() => {
+        throw new Error('No leaf available');
+      });
+    for (let i = 0; i < 4; i++) await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(6);
+    spyOn(sessionManager, 'getSessionId').mockReturnValue('another-session');
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(7);
+    await emit('session_shutdown', { reason: 'reload' });
+    await emit('session_start');
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(8);
+  });
+});
+
+test('a restored leaf with the same IDs retries failed branch reads before acknowledging mail', async () => {
+  await withMailbox(async ({ sessionManager, emit, receive, dir, ui }) => {
+    const notify = spyOn(ui, 'notify').mockImplementation(() => {});
+    const leafId = sessionManager.appendCustomEntry('start');
+    const id = await receive(sender);
+    const branch = spyOn(sessionManager, 'getBranch');
+    await emit('turn_start');
+    const leaf = { ...sessionManager.getLeafEntry()! };
+    spyOn(sessionManager, 'getLeafEntry').mockReturnValue(leaf);
+    const restored = {
+      ...draft(id, sender, 'Remote report'),
+      id: 'restored',
+      parentId: null,
+      timestamp: leaf.timestamp,
+    };
+    leaf.parentId = restored.id;
+    expect(leaf.id).toBe(leafId);
+    branch
+      .mockImplementationOnce(() => {
+        throw new Error('Branch unavailable');
+      })
+      .mockReturnValue([restored, leaf]);
+    await emit('turn_start');
+    expect(notify).toHaveBeenCalledWith(
+      'Could not process the HC inbox: Branch unavailable',
+      'warning',
+    );
+    expect(await readdir(dir)).toHaveLength(1);
+    await emit('turn_start');
+    expect(branch).toHaveBeenCalledTimes(3);
+    expect(await readdir(dir)).toEqual([]);
   });
 });
 

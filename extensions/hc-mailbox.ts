@@ -2,6 +2,7 @@ import type {
   AgentBeforeSettleEvent,
   BoundaryResult,
   ExtensionAPI,
+  SessionEntry,
   TurnEndEvent,
 } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
@@ -499,19 +500,62 @@ export function registerHcMailbox(
       }
     };
 
+    // Pi sessions are append-only. A restored session can reuse IDs with new entry objects.
+    let cached:
+      | {
+          manager: WeakRef<typeof ctx.sessionManager>;
+          sessionId: string;
+          leafId: string;
+          leaf: WeakRef<SessionEntry>;
+          ids: Set<string>;
+        }
+      | undefined;
+    const branchKey = (manager: typeof ctx.sessionManager) => {
+      try {
+        const sessionId = manager.getSessionId?.();
+        const leafId = manager.getLeafId?.();
+        const leaf = manager.getLeafEntry?.();
+        if (sessionId && leafId && leaf?.id === leafId) return { sessionId, leafId, leaf };
+      } catch {
+        // Without a reliable key, always read the branch.
+      }
+    };
+    const committedIds = () => {
+      const manager = ctx.sessionManager;
+      const key = branchKey(manager);
+      if (
+        key &&
+        cached &&
+        cached.manager.deref() === manager &&
+        cached.sessionId === key.sessionId &&
+        cached.leafId === key.leafId &&
+        cached.leaf.deref() === key.leaf
+      ) {
+        return cached.ids;
+      }
+      cached = undefined;
+      const branch = manager.getBranch();
+      const ids = new Set<string>();
+      for (const entry of branch) {
+        if (entry.type !== 'custom_message' || entry.customType !== hcMessageType) continue;
+        for (const id of messageIds(entry.details)) ids.add(id);
+      }
+      if (key && branch.at(-1) === key.leaf) {
+        const { sessionId, leafId, leaf } = key;
+        cached = { manager: new WeakRef(manager), sessionId, leafId, leaf: new WeakRef(leaf), ids };
+      }
+      return ids;
+    };
+
     const reconcile = async () => {
       const entries = (await readdir(dir, { withFileTypes: true }))
         .filter((entry) => entry.isFile() && filePattern.test(entry.name))
         .map((entry) => entry.name)
         .sort();
       if (!entries.length) return [];
-      const committed = new Set<string>();
-      for (const entry of ctx.sessionManager.getBranch()) {
-        if (entry.type !== 'custom_message' || entry.customType !== hcMessageType) continue;
-        for (const id of messageIds(entry.details)) {
-          committed.add(id);
-          inFlight.delete(id);
-        }
+      const committed = committedIds();
+      for (const id of inFlight.keys()) {
+        if (committed.has(id)) inFlight.delete(id);
       }
       return (
         await Promise.all(
