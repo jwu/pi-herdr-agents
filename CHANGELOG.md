@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1
+
+- Reuse committed message IDs while the session branch stays unchanged. Recheck the branch after a session or leaf change.
+
 ## 0.14.0
 
 - `hc_subagent` accepts an inline profile with a required `prompt`. The child keeps the profile across `hc_renew` without exposing the prompt in launch arguments.
